@@ -7,6 +7,7 @@ Solo lee las carpetas de origen y escribe copias en la carpeta de destino.
 """
 import argparse
 import csv
+import json
 from datetime import datetime
 import os
 import re
@@ -218,6 +219,78 @@ def unique_dest(dest_dir, name, size):
         n += 1
 
 
+def _need_mutagen():
+    try:
+        import mutagen  # noqa: F401
+    except ImportError:
+        raise ValueError("Para escribir etiquetas falta la librería mutagen. "
+                         "En la terminal ejecuta: python3 -m pip install mutagen")
+
+
+def _tags_open(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".wav":
+        from mutagen.wave import WAVE
+        return "id3", WAVE(path)
+    if ext in (".aif", ".aiff"):
+        from mutagen.aiff import AIFF
+        return "id3", AIFF(path)
+    from mutagen import File
+    f = File(path, easy=True)
+    if f is None:
+        raise ValueError("formato sin soporte de etiquetas")
+    return "easy", f
+
+
+def read_title(path):
+    kind, f = _tags_open(path)
+    if kind == "id3":
+        fr = f.tags.getall("TIT2") if f.tags is not None else []
+        return str(fr[0]) if fr else None
+    cur = f.get("title") if f.tags is not None else None
+    return cur[0] if cur else None
+
+
+def write_title(path, title):
+    """Escribe el título (o lo borra si title es None). No toca ninguna otra etiqueta.
+    Devuelve el título anterior."""
+    kind, f = _tags_open(path)
+    if kind == "id3":
+        from mutagen.id3 import TIT2
+        if f.tags is None:
+            f.add_tags()
+        fr = f.tags.getall("TIT2")
+        old = str(fr[0]) if fr else None
+        f.tags.delall("TIT2")
+        if title is not None:
+            f.tags.add(TIT2(encoding=3, text=[title]))
+        f.save()
+        return old
+    if f.tags is None:
+        f.add_tags()
+    cur = f.get("title")
+    old = cur[0] if cur else None
+    if title is None:
+        try:
+            del f["title"]
+        except KeyError:
+            pass
+    else:
+        f["title"] = [title]
+    f.save()
+    return old
+
+
+def target_name(src, track, rename_xml):
+    base = os.path.basename(src)
+    if not rename_xml or not track["stem"]:
+        return base
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", track["stem"]).strip(" .")
+    if not stem:
+        return base
+    return stem + os.path.splitext(base)[1]
+
+
 def _copy(src, size, dest_dir, log):
     """Copia sin pisar nada. Devuelve (estado, ruta_en_destino)."""
     os.makedirs(dest_dir, exist_ok=True)
@@ -232,38 +305,62 @@ def _copy(src, size, dest_dir, log):
         return "error", None
 
 
-def _move(src, size, dest_dir, log):
-    """Mueve sin pisar nada y sin riesgo de perder el archivo.
-    Mismo disco: renombra. Otro disco: copia, verifica el tamaño y solo entonces quita el original."""
+def _transfer(src, size, dest_dir, name, move, title, log):
+    """Copia o mueve src a dest_dir/name sin pisar nada.
+    Si title no es None, lo escribe en la COPIA y lo verifica; el original solo se quita
+    (en modo mover) cuando todo salió bien. Si la etiqueta falla, el archivo pasa igualmente sin etiquetar.
+    Devuelve (estado, ruta_destino, titulo_anterior, etiqueta_ok)."""
     os.makedirs(dest_dir, exist_ok=True)
-    target = unique_dest(dest_dir, os.path.basename(src), size)
+    target = unique_dest(dest_dir, name, size)
     if target is None:
-        return "existia", os.path.join(dest_dir, os.path.basename(src))
+        return "existia", os.path.join(dest_dir, name), None, None
     try:
-        if os.stat(src).st_dev == os.stat(dest_dir).st_dev:
+        if move and title is None and os.stat(src).st_dev == os.stat(dest_dir).st_dev:
             os.rename(src, target)
-            return "movida", target
+            return "movida", target, None, None
         shutil.copy2(src, target)
         if os.path.getsize(target) != os.path.getsize(src):
             os.remove(target)
-            log(f"  No se movió {src}: el tamaño no coincidió tras copiar. El original sigue en su sitio.")
-            return "error", None
+            log(f"  No se transfirió {os.path.basename(src)}: el tamaño no coincidió tras copiar. El original sigue en su sitio.")
+            return "error", None, None, None
+        old, tag_ok = None, None
+        if title is not None:
+            try:
+                _need_mutagen()
+                old = write_title(target, title)
+                if read_title(target) != title:
+                    raise ValueError("la etiqueta no quedó guardada")
+                tag_ok = True
+            except Exception as e:
+                tag_ok = False
+                log(f"  No se pudo escribir el título en {os.path.basename(src)} ({e}). Se transfiere sin etiquetar.")
+                try:
+                    os.remove(target)
+                    shutil.copy2(src, target)  # copia limpia, por si el intento dejó algo a medias
+                except OSError as e2:
+                    log(f"  No se pudo rehacer la copia limpia: {e2}")
+                    return "error", None, None, False
     except OSError as e:
-        log(f"  No se pudo mover {src}: {e}")
-        return "error", None
-    try:
-        os.remove(src)
-    except OSError as e:
-        log(f"  Se copió {os.path.basename(src)} pero no se pudo quitar el original: {e}")
-        return "copiada", target
-    return "movida", target
+        log(f"  No se pudo transferir {src}: {e}")
+        return "error", None, None, None
+    if move:
+        try:
+            os.remove(src)
+        except OSError as e:
+            log(f"  Se copió {os.path.basename(src)} pero no se pudo quitar el original: {e}")
+            return "copiada", target, old, tag_ok
+        return "movida", target, old, tag_ok
+    return "copiada", target, old, tag_ok
 
 
-def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=False, move=False):
+def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=False,
+        move=False, set_title=False, rename_xml=False):
     dest = os.path.abspath(dest)
     for f in folders:
         if os.path.realpath(f) == os.path.realpath(dest):
             raise ValueError("La carpeta de destino no puede ser una carpeta de origen.")
+    if set_title:
+        _need_mutagen()
     log("Leyendo el XML...")
     tracks = read_xml(xml_path)
     con_tam = sum(1 for t in tracks if t["size"])
@@ -279,6 +376,12 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     size_ok = sum(1 for r in found if r["best"]["size_match"] == "idéntico")
     by_conf = {k: sum(1 for r in found if r["conf"] == k) for k in ("muy alta", "alta", "media", "baja")}
 
+    def is_sure(r):
+        return r["conf"] in ("muy alta", "alta") and not r["review"]
+
+    sure = sum(1 for r in found if is_sure(r))
+    need_meta = set_title or rename_xml
+
     log("")
     log(f"Coinciden: {len(found)}    Faltan: {len(missing)}")
     log(f"  Confianza  muy alta: {by_conf['muy alta']} · alta: {by_conf['alta']} · "
@@ -291,28 +394,47 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
             f'elegida {os.path.basename(r["best"]["path"])}')
     if len(review) > 15:
         log(f"   … y {len(review) - 15} más (están en el informe).")
+    if need_meta:
+        log(f"  Coincidencias seguras (confianza alta o muy alta y sin dudas): {sure}. "
+            f"Solo a esas se les aplica el título/nombre del XML.")
 
     verbo = "mover" if move else "copiar"
     if dry_run:
         n = len({r["best"]["path"] for r in found})
         log("")
-        log(f"Simulación: se podrían {verbo} {n} archivos. No se tocó nada.")
+        log(f"Simulación: se podrían {verbo} {n} archivos"
+            + (f" y aplicar el título/nombre del XML a {sure}" if need_meta else "")
+            + ". No se tocó nada.")
         return len(found), len(missing)
 
     os.makedirs(dest, exist_ok=True)
     done = existed = alts = errors = 0
-    handled, final, moves = set(), {}, []
+    n_meta = n_doubt = n_tagerr = 0
+    handled, final, meta, moves = set(), {}, {}, []
     for r in found:
+        t = r["track"]
         src, size = r["best"]["path"], r["best"]["size"]
         if src in handled:
-            final.setdefault(src, final.get(src))
             continue
         handled.add(src)
-        res, target = (_move if move else _copy)(src, size, dest, log)
+        sure_r = is_sure(r)
+        name = target_name(src, t, rename_xml and sure_r)
+        title = t["name"] if (set_title and sure_r and t["name"]) else None
+        res, target, old, tag_ok = _transfer(src, size, dest, name, move, title, log)
         final[src] = target
+        if need_meta:
+            if not sure_r:
+                meta[src] = "NO (confianza insuficiente o varias coincidencias)"
+                n_doubt += 1
+            elif tag_ok is False:
+                meta[src] = "etiqueta NO (error)" + (", nombre sí" if rename_xml else "")
+                n_tagerr += 1
+            elif res in ("movida", "copiada"):
+                meta[src] = "aplicados"
+                n_meta += 1
         if res == "movida":
             done += 1
-            moves.append((src, target))
+            moves.append((src, target, json.dumps(old) if tag_ok else ""))
         elif res == "copiada":
             done += 1
         elif res == "existia":
@@ -330,24 +452,25 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
         move_log = os.path.join(dest, "movimientos_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
         with open(move_log, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["origen", "destino"])
+            w.writerow(["origen", "destino", "titulo_anterior"])
             w.writerows(moves)
 
     with open(os.path.join(dest, "informe_recuperamix.csv"), "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
         w.writerow(["Artista", "Título", "Estado", "Confianza", "Puntaje", "Motivo", "Tamaño en XML",
                     "Tamaño del archivo", "Tamaño coincide", "Candidatas", "Revisar",
-                    "Archivo elegido (origen)", "Archivo en destino", "Otras candidatas"])
+                    "Archivo elegido (origen)", "Archivo en destino", "Título/nombre del XML aplicados",
+                    "Otras candidatas"])
         for r in results:
             t, b = r["track"], r["best"]
             if b:
                 w.writerow([t["artist"], t["name"], "ENCONTRADA", r["conf"], b["score"], b["how"],
                             t["size"] or "", b["size"], b["size_match"] or "no",
                             1 + len(r["others"]), "SÍ" if r["review"] else "", b["path"],
-                            final.get(b["path"]) or "",
+                            final.get(b["path"]) or "", meta.get(b["path"], ""),
                             " | ".join(c["path"] for c in r["others"][:5])])
             else:
-                w.writerow([t["artist"], t["name"], "FALTA", "", "", "", t["size"] or "", "", "", 0, "", "", "", ""])
+                w.writerow([t["artist"], t["name"], "FALTA", "", "", "", t["size"] or "", "", "", 0, "", "", "", "", ""])
     with open(os.path.join(dest, "faltan.txt"), "w", encoding="utf-8") as fh:
         for r in missing:
             fh.write(f'{r["track"]["artist"]} - {r["track"]["name"]}\n')
@@ -365,6 +488,9 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     log(f'{"Movidas" if move else "Copiadas"}: {done}   Ya existían en destino: {existed}'
         + (f"   Errores: {errors}" if errors else "")
         + (f"   Alternativas copiadas a _revisar: {alts}" if copy_alternatives else ""))
+    if need_meta:
+        log(f"Título/nombre del XML aplicados: {n_meta}   Omitidos por duda: {n_doubt}"
+            + (f"   Con error de etiqueta: {n_tagerr}" if n_tagerr else ""))
     if move:
         log("Lo que no coincidió sigue en tus carpetas de origen, para que lo revises.")
         if existed:
@@ -376,7 +502,8 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
 
 
 def undo(dest, log=print):
-    """Devuelve a su carpeta original los archivos del último movimiento."""
+    """Devuelve a su carpeta y nombre originales los archivos del último movimiento
+    (y restaura el título anterior si se había cambiado)."""
     from glob import glob
     logs = sorted(p for p in glob(os.path.join(dest, "movimientos_*.csv")) if not p.endswith(".deshecho.csv"))
     if not logs:
@@ -409,6 +536,13 @@ def undo(dest, log=print):
             except OSError as e:
                 log(f"  No se pudo devolver {os.path.basename(cur)}: {e}")
                 skipped += 1
+                continue
+            prev = row.get("titulo_anterior") or ""
+            if prev:
+                try:
+                    write_title(orig, json.loads(prev))
+                except Exception as e:
+                    log(f"  Volvió a su sitio, pero no se pudo restaurar el título de {os.path.basename(orig)}: {e}")
     os.rename(last, last[:-4] + ".deshecho.csv")
     log(f"Devueltos a su sitio: {back}   Omitidos: {skipped}")
 
@@ -457,6 +591,8 @@ def gui():
     dry = tk.BooleanVar(value=True)
     alt = tk.BooleanVar(value=False)
     mode = tk.StringVar(value="copiar")
+    settitle = tk.BooleanVar(value=False)
+    rename = tk.BooleanVar(value=False)
 
     ttk.Label(root, text="RecuperaMix", style="Title.TLabel").pack(anchor="w", padx=24, pady=(20, 0))
     ttk.Label(root, text="Cruza tu colección de Rekordbox con tus carpetas y copia solo lo que ya tenías.",
@@ -534,10 +670,13 @@ def gui():
     ttk.Radiobutton(mf, text="Copiar", variable=mode, value="copiar").pack(side="left", padx=(0, 10))
     ttk.Radiobutton(mf, text="Mover (las saca de la carpeta de origen)", variable=mode,
                     value="mover").pack(side="left")
-    ttk.Checkbutton(c3, text="Solo simular (no copia ni mueve nada, solo muestra qué encontraría)",
-                    variable=dry).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-    ttk.Checkbutton(c3, text="Copiar (nunca mover) las alternativas dudosas a la subcarpeta «_revisar»",
-                    variable=alt).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+    opt = ttk.Frame(c3, style="Card.TFrame")
+    opt.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    ttk.Checkbutton(opt, text="Solo simular (no toca nada)", variable=dry).grid(row=0, column=0, sticky="w", padx=(0, 18))
+    ttk.Checkbutton(opt, text="Escribir título del XML en la etiqueta", variable=settitle).grid(row=0, column=1, sticky="w")
+    ttk.Checkbutton(opt, text="Alternativas dudosas → _revisar (copia)", variable=alt).grid(row=1, column=0, sticky="w", padx=(0, 18), pady=(4, 0))
+    ttk.Checkbutton(opt, text="Renombrar archivo como en el XML", variable=rename).grid(row=1, column=1, sticky="w", pady=(4, 0))
+
 
     # Botón y progreso
     go_btn = ttk.Button(root, text="Buscar y copiar", style="Go.TButton")
@@ -599,6 +738,17 @@ def gui():
                     "a la carpeta destino.\n\nNo se borra nada ni se pisa nada, y se guarda un registro "
                     "para poder deshacerlo.\n\n¿Continuar?"):
                 return
+        if (settitle.get() or rename.get()) and not dry.get():
+            quien = ("Como estás en modo MOVER, el archivo que llegue al destino será el único y quedará "
+                     "con los cambios (el título anterior se guarda en el registro para poder deshacer)."
+                     if mode.get() == "mover" else
+                     "Los cambios se aplican solo a las COPIAS del destino; tus originales no se tocan.")
+            if not messagebox.askyesno(
+                    "Confirmar cambios en los archivos",
+                    "Se pondrá el título y/o el nombre del archivo como están en el XML, SOLO en las "
+                    "coincidencias seguras (confianza alta o muy alta y sin dudas).\n\n" + quien +
+                    "\n\n¿Continuar?"):
+                return
         out.delete("1.0", "end")
         open_btn.pack_forget()
         go_btn.state(["disabled"])
@@ -607,7 +757,8 @@ def gui():
         def work():
             ok = False
             try:
-                run(xml, folders, dest, dry.get(), log, alt.get(), mode.get() == "mover")
+                run(xml, folders, dest, dry.get(), log, alt.get(), mode.get() == "mover",
+                    settitle.get(), rename.get())
                 ok = True
             except Exception as e:
                 log(f"ERROR: {e}")
@@ -649,10 +800,12 @@ def main():
     ap.add_argument("destino")
     ap.add_argument("origen", nargs="+")
     ap.add_argument("--simular", action="store_true")
+    ap.add_argument("--titulo", action="store_true", help="escribe el titulo del XML en la etiqueta (coincidencias seguras)")
+    ap.add_argument("--renombrar", action="store_true", help="renombra el archivo como en el XML (coincidencias seguras)")
     ap.add_argument("--mover", action="store_true", help="mueve en vez de copiar (guarda registro para deshacer)")
     ap.add_argument("--alternativas", action="store_true", help="copia tambien las alternativas dudosas a _revisar")
     a = ap.parse_args()
-    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas, a.mover)
+    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas, a.mover, a.titulo, a.renombrar)
 
 
 if __name__ == "__main__":
