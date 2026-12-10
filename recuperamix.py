@@ -22,7 +22,8 @@ from urllib.parse import unquote, urlparse
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".flac", ".aiff", ".aif", ".aac", ".ogg", ".wma", ".alac"}
 # palabras que casi nunca distinguen una canción de otra y estorban al comparar
 NOISE = {"www", "com", "net", "org", "feat", "ft", "featuring", "official", "audio", "video",
-         "lyrics", "hq", "free", "download"}
+         "lyrics", "hq", "free", "download",
+         "mp3", "wav", "m4a", "flac", "aiff", "aif", "aac", "ogg"}
 DUDOSA_MIN = 70  # por debajo de este puntaje la coincidencia se considera dudosa
 
 
@@ -38,6 +39,13 @@ def norm(s):
 def clean_title(s):
     n = re.sub(r"\boriginal mix\b", " ", norm(s))
     return " ".join(w for w in n.split() if w not in NOISE)
+
+
+def display_name(name):
+    """Título del XML tal como se muestra, sin la extensión (.mp3, .wav...) que a veces trae al final."""
+    n = (name or "").strip()
+    n = re.sub(r"\.(mp3|wav|m4a|flac|aiff?|aac|ogg|wma|alac)\s*$", "", n, flags=re.I)
+    return n.strip()
 
 
 def lead_bpm(text):
@@ -279,7 +287,7 @@ def find_candidates(t, ix):
                 if i not in found and words & {x for x in ix.alltok[i] if not x.isdigit()}:
                     add(i, 30, "mismo tamaño y palabras en común")
 
-    bp = {str(b) for b in t.get("bpms", ())}
+    bp = {x for b in t.get("bpms", ()) for x in (str(b), f"{b:03d}")}
     out = []
     for i, (score, how) in found.items():
         p, size = ix.files[i]
@@ -339,13 +347,16 @@ def is_dudosa(r):
 
 # ----------------------------------------------------------------------------- transferencia
 def target_name(src, track):
-    """Nombre final: el nombre de archivo del XML (o su título), con la extensión real."""
+    """Nombre final: el título del XML (sin su extensión) más la extensión real del archivo."""
     base = os.path.basename(src)
-    stem = track["stem"] or track["name"]
+    ext = os.path.splitext(base)[1]
+    stem = display_name(track["name"]) or track["stem"]
     stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", stem).strip(" .")
     if not stem:
         return base
-    return stem + os.path.splitext(base)[1]
+    while len((stem + ext).encode("utf-8")) > 240:   # límite de macOS: 255 bytes por nombre
+        stem = stem[:-1]
+    return stem.rstrip(" .") + ext
 
 
 def unique_dest(dest_dir, name, size, loose=False, created=None):
@@ -515,8 +526,9 @@ def run(xml_path, folders, dest, dry_run=False, log=print, move=False, rename=Fa
         do_ren = rename and not d
         name = target_name(src, t) if do_ren else os.path.basename(src)
         title = None
-        if do_ren and mutagen_ok and t["name"] and tag_titles.get(src) != t["name"]:
-            title = t["name"]
+        want = display_name(t["name"])
+        if do_ren and mutagen_ok and want and tag_titles.get(src) != want:
+            title = want
         res, target, old, tag_ok = _transfer(src, size, dest, name, move, title, log, do_ren, created)
         final[src] = target
         verb = "movida" if move else "copiada"
@@ -767,7 +779,7 @@ def gui():
     of = ttk.Frame(c3, style="Card.TFrame")
     of.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
     ttk.Checkbutton(of, text="Solo simular (no toca nada)", variable=dry).pack(side="left", padx=(0, 20))
-    cb_rename = ttk.Checkbutton(of, text="Renombrar con el nombre y título del XML", variable=rename)
+    cb_rename = ttk.Checkbutton(of, text="Renombrar con el título del XML", variable=rename)
     cb_rename.pack(side="left")
     ttk.Label(c3, text="Al mover, el renombrado es obligatorio y lo dudoso se queda en el origen para que lo revises.",
               style="Muted.TLabel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))

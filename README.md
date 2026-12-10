@@ -4,10 +4,10 @@ Cruza el XML de tu colección de Rekordbox con carpetas de música y lleva a una
 ## Uso
 1. Elige el XML, las carpetas con música y la carpeta destino.
 2. Elige **Copiar** o **Mover**. Empieza con «Solo simular».
-3. «Renombrar» pone el nombre de archivo y el título (etiqueta) que tiene la canción en el XML. Al **mover** siempre se renombra.
+3. «Renombrar» pone como nombre de archivo y como título (etiqueta) el título que tiene la canción en el XML (sin su extensión .mp3 si la trae). Al **mover** siempre se renombra.
 
 ## Cómo decide
-Cada archivo candidato recibe puntos: nombre de archivo del XML (100/95), título del XML igual al nombre o a la etiqueta del archivo (90), palabras en común (hasta 85). Suman el BPM inicial del título ("94. ...") o AverageBpm si aparece (+10) y el tamaño idéntico (+50). Se ignoran mayúsculas, acentos, "feat/ft" y "www/com".
+Cada archivo candidato recibe puntos: nombre de archivo guardado en el XML (100/95), título del XML igual al nombre o a la etiqueta del archivo (90), palabras en común (hasta 85). Suman el BPM inicial del título ("94. ...") o AverageBpm si aparece (+10) y el tamaño idéntico (+50). Se ignoran mayúsculas, acentos, "feat/ft" y "www/com".
 Si hay varias candidatas parecidas, o la coincidencia es débil, es **dudosa**: al mover se queda en el origen y aparece en `revisar.txt`; al copiar se copia sin renombrar.
 
 ## Seguridad
