@@ -7,6 +7,7 @@ Solo lee las carpetas de origen y escribe copias en la carpeta de destino.
 """
 import argparse
 import csv
+from datetime import datetime
 import os
 import re
 import shutil
@@ -218,19 +219,47 @@ def unique_dest(dest_dir, name, size):
 
 
 def _copy(src, size, dest_dir, log):
+    """Copia sin pisar nada. Devuelve (estado, ruta_en_destino)."""
     os.makedirs(dest_dir, exist_ok=True)
     target = unique_dest(dest_dir, os.path.basename(src), size)
     if target is None:
-        return "existia"
+        return "existia", os.path.join(dest_dir, os.path.basename(src))
     try:
         shutil.copy2(src, target)
-        return "copiada"
+        return "copiada", target
     except OSError as e:
         log(f"  No se pudo copiar {src}: {e}")
-        return "error"
+        return "error", None
 
 
-def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=False):
+def _move(src, size, dest_dir, log):
+    """Mueve sin pisar nada y sin riesgo de perder el archivo.
+    Mismo disco: renombra. Otro disco: copia, verifica el tamaño y solo entonces quita el original."""
+    os.makedirs(dest_dir, exist_ok=True)
+    target = unique_dest(dest_dir, os.path.basename(src), size)
+    if target is None:
+        return "existia", os.path.join(dest_dir, os.path.basename(src))
+    try:
+        if os.stat(src).st_dev == os.stat(dest_dir).st_dev:
+            os.rename(src, target)
+            return "movida", target
+        shutil.copy2(src, target)
+        if os.path.getsize(target) != os.path.getsize(src):
+            os.remove(target)
+            log(f"  No se movió {src}: el tamaño no coincidió tras copiar. El original sigue en su sitio.")
+            return "error", None
+    except OSError as e:
+        log(f"  No se pudo mover {src}: {e}")
+        return "error", None
+    try:
+        os.remove(src)
+    except OSError as e:
+        log(f"  Se copió {os.path.basename(src)} pero no se pudo quitar el original: {e}")
+        return "copiada", target
+    return "movida", target
+
+
+def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=False, move=False):
     dest = os.path.abspath(dest)
     for f in folders:
         if os.path.realpath(f) == os.path.realpath(dest):
@@ -263,37 +292,62 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     if len(review) > 15:
         log(f"   … y {len(review) - 15} más (están en el informe).")
 
+    verbo = "mover" if move else "copiar"
     if dry_run:
+        n = len({r["best"]["path"] for r in found})
         log("")
-        log("Simulación: no se copió nada.")
+        log(f"Simulación: se podrían {verbo} {n} archivos. No se tocó nada.")
         return len(found), len(missing)
 
     os.makedirs(dest, exist_ok=True)
-    copied = existed = alts = 0
+    done = existed = alts = errors = 0
+    handled, final, moves = set(), {}, []
     for r in found:
-        res = _copy(r["best"]["path"], r["best"]["size"], dest, log)
-        copied += res == "copiada"
-        existed += res == "existia"
+        src, size = r["best"]["path"], r["best"]["size"]
+        if src in handled:
+            final.setdefault(src, final.get(src))
+            continue
+        handled.add(src)
+        res, target = (_move if move else _copy)(src, size, dest, log)
+        final[src] = target
+        if res == "movida":
+            done += 1
+            moves.append((src, target))
+        elif res == "copiada":
+            done += 1
+        elif res == "existia":
+            existed += 1
+        else:
+            errors += 1
         if copy_alternatives and r["review"]:
             for c in r["others"]:
                 if c["score"] >= r["best"]["score"] - 20:
-                    if _copy(c["path"], c["size"], os.path.join(dest, "_revisar"), log) == "copiada":
+                    if _copy(c["path"], c["size"], os.path.join(dest, "_revisar"), log)[0] == "copiada":
                         alts += 1
+
+    move_log = None
+    if moves:
+        move_log = os.path.join(dest, "movimientos_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".csv")
+        with open(move_log, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["origen", "destino"])
+            w.writerows(moves)
 
     with open(os.path.join(dest, "informe_recuperamix.csv"), "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
         w.writerow(["Artista", "Título", "Estado", "Confianza", "Puntaje", "Motivo", "Tamaño en XML",
                     "Tamaño del archivo", "Tamaño coincide", "Candidatas", "Revisar",
-                    "Archivo elegido", "Otras candidatas"])
+                    "Archivo elegido (origen)", "Archivo en destino", "Otras candidatas"])
         for r in results:
             t, b = r["track"], r["best"]
             if b:
                 w.writerow([t["artist"], t["name"], "ENCONTRADA", r["conf"], b["score"], b["how"],
                             t["size"] or "", b["size"], b["size_match"] or "no",
                             1 + len(r["others"]), "SÍ" if r["review"] else "", b["path"],
+                            final.get(b["path"]) or "",
                             " | ".join(c["path"] for c in r["others"][:5])])
             else:
-                w.writerow([t["artist"], t["name"], "FALTA", "", "", "", t["size"] or "", "", "", 0, "", "", ""])
+                w.writerow([t["artist"], t["name"], "FALTA", "", "", "", t["size"] or "", "", "", 0, "", "", "", ""])
     with open(os.path.join(dest, "faltan.txt"), "w", encoding="utf-8") as fh:
         for r in missing:
             fh.write(f'{r["track"]["artist"]} - {r["track"]["name"]}\n')
@@ -308,9 +362,55 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
             fh.write("\n")
 
     log("")
-    log(f"Copiadas: {copied}   Ya existían: {existed}" + (f"   Alternativas en _revisar: {alts}" if copy_alternatives else ""))
+    log(f'{"Movidas" if move else "Copiadas"}: {done}   Ya existían en destino: {existed}'
+        + (f"   Errores: {errors}" if errors else "")
+        + (f"   Alternativas copiadas a _revisar: {alts}" if copy_alternatives else ""))
+    if move:
+        log("Lo que no coincidió sigue en tus carpetas de origen, para que lo revises.")
+        if existed:
+            log("Los que 'ya existían en destino' NO se movieron: el original sigue en su carpeta.")
+        if move_log:
+            log(f"Registro para deshacer: {os.path.basename(move_log)}")
     log(f"Informe, faltan.txt y revisar.txt guardados en: {dest}")
     return len(found), len(missing)
+
+
+def undo(dest, log=print):
+    """Devuelve a su carpeta original los archivos del último movimiento."""
+    from glob import glob
+    logs = sorted(p for p in glob(os.path.join(dest, "movimientos_*.csv")) if not p.endswith(".deshecho.csv"))
+    if not logs:
+        raise ValueError("No hay ningún registro de movimientos en esa carpeta.")
+    last = logs[-1]
+    log(f"Deshaciendo: {os.path.basename(last)}")
+    back = skipped = 0
+    with open(last, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            orig, cur = row["origen"], row["destino"]
+            if not os.path.exists(cur):
+                log(f"  No está en destino (¿lo moviste o borraste?): {os.path.basename(cur)}")
+                skipped += 1
+                continue
+            if os.path.exists(orig):
+                log(f"  Ya hay un archivo en el origen, no se pisa: {orig}")
+                skipped += 1
+                continue
+            try:
+                os.makedirs(os.path.dirname(orig), exist_ok=True)
+                if os.stat(cur).st_dev == os.stat(os.path.dirname(orig)).st_dev:
+                    os.rename(cur, orig)
+                else:
+                    shutil.copy2(cur, orig)
+                    if os.path.getsize(orig) != os.path.getsize(cur):
+                        os.remove(orig)
+                        raise OSError("tamaño distinto tras copiar")
+                    os.remove(cur)
+                back += 1
+            except OSError as e:
+                log(f"  No se pudo devolver {os.path.basename(cur)}: {e}")
+                skipped += 1
+    os.rename(last, last[:-4] + ".deshecho.csv")
+    log(f"Devueltos a su sitio: {back}   Omitidos: {skipped}")
 
 
 def gui():
@@ -325,8 +425,8 @@ def gui():
     root = tk.Tk()
     root.title("RecuperaMix")
     root.configure(bg=BG)
-    root.geometry("800x800")
-    root.minsize(740, 700)
+    root.geometry("800x780")
+    root.minsize(740, 680)
 
     st = ttk.Style(root)
     try:
@@ -338,7 +438,7 @@ def gui():
     st.configure("TLabel", background=BG, foreground=FG, font=("Helvetica", 12))
     st.configure("Card.TLabel", background=CARD, foreground=FG, font=("Helvetica", 12))
     st.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Helvetica", 11))
-    st.configure("Title.TLabel", background=BG, foreground=FG, font=("Helvetica", 26, "bold"))
+    st.configure("Title.TLabel", background=BG, foreground=FG, font=("Helvetica", 22, "bold"))
     st.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Helvetica", 12))
     st.configure("Step.TLabel", background=CARD, foreground=ACC, font=("Helvetica", 12, "bold"))
     st.configure("Pick.TButton", background="#2a2e3d", foreground=FG, borderwidth=0,
@@ -349,11 +449,14 @@ def gui():
     st.map("Go.TButton", background=[("active", ACC2), ("disabled", "#3a3d4a")])
     st.configure("TCheckbutton", background=CARD, foreground=FG, font=("Helvetica", 12))
     st.map("TCheckbutton", background=[("active", CARD)])
+    st.configure("TRadiobutton", background=CARD, foreground=FG, font=("Helvetica", 12))
+    st.map("TRadiobutton", background=[("active", CARD)])
     st.configure("TProgressbar", troughcolor=CARD, background=ACC, borderwidth=0, thickness=8)
 
     xml_var, dest_var = tk.StringVar(), tk.StringVar()
     dry = tk.BooleanVar(value=True)
     alt = tk.BooleanVar(value=False)
+    mode = tk.StringVar(value="copiar")
 
     ttk.Label(root, text="RecuperaMix", style="Title.TLabel").pack(anchor="w", padx=24, pady=(20, 0))
     ttk.Label(root, text="Cruza tu colección de Rekordbox con tus carpetas y copia solo lo que ya tenías.",
@@ -391,7 +494,7 @@ def gui():
     c2 = card()
     ttk.Label(c2, text="2", style="Step.TLabel").grid(row=0, column=0, sticky="w")
     ttk.Label(c2, text="Carpetas con música (donde buscar)", style="Card.TLabel").grid(row=0, column=1, sticky="w")
-    lb = tk.Listbox(c2, height=4, bg="#12141a", fg=FG, selectbackground=ACC, relief="flat",
+    lb = tk.Listbox(c2, height=3, bg="#12141a", fg=FG, selectbackground=ACC, relief="flat",
                     highlightthickness=1, highlightbackground="#2a2e3d", font=("Helvetica", 12),
                     activestyle="none", selectmode="extended")
     lb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0), padx=(0, 10))
@@ -425,18 +528,26 @@ def gui():
     ttk.Button(c3, text="Elegir carpeta…", style="Pick.TButton", command=pick_dest).grid(row=1, column=2, pady=(8, 0))
     c3.columnconfigure(0, weight=1)
 
-    ttk.Checkbutton(c3, text="Solo simular (no copia nada, solo muestra qué encontraría)",
-                    variable=dry).grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
-    ttk.Checkbutton(c3, text="Si hay varias coincidencias parecidas, copiar también las alternativas a «_revisar»",
-                    variable=alt).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+    mf = ttk.Frame(c3, style="Card.TFrame")
+    mf.grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+    ttk.Label(mf, text="Qué hacer con las coincidencias:", style="Card.TLabel").pack(side="left", padx=(0, 10))
+    ttk.Radiobutton(mf, text="Copiar", variable=mode, value="copiar").pack(side="left", padx=(0, 10))
+    ttk.Radiobutton(mf, text="Mover (las saca de la carpeta de origen)", variable=mode,
+                    value="mover").pack(side="left")
+    ttk.Checkbutton(c3, text="Solo simular (no copia ni mueve nada, solo muestra qué encontraría)",
+                    variable=dry).grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    ttk.Checkbutton(c3, text="Copiar (nunca mover) las alternativas dudosas a la subcarpeta «_revisar»",
+                    variable=alt).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
     # Botón y progreso
     go_btn = ttk.Button(root, text="Buscar y copiar", style="Go.TButton")
     go_btn.pack(fill="x", padx=24, pady=(12, 4))
+    mode.trace_add("write", lambda *a: go_btn.configure(
+        text="Buscar y mover" if mode.get() == "mover" else "Buscar y copiar"))
     bar = ttk.Progressbar(root, mode="indeterminate")
     bar.pack(fill="x", padx=24, pady=(2, 4))
 
-    out = tk.Text(root, height=7, bg=CARD, fg=FG, relief="flat", font=("Menlo", 11),
+    out = tk.Text(root, height=5, bg=CARD, fg=FG, relief="flat", font=("Menlo", 11),
                   highlightthickness=0, padx=10, pady=8, wrap="word")
     out.pack(fill="both", expand=True, padx=24, pady=(4, 8))
     out.insert("end", "Elige el XML, las carpetas de origen y el destino. Empieza con «Solo simular».\n")
@@ -481,6 +592,13 @@ def gui():
         if not dest:
             messagebox.showwarning("Falta el destino", "Elige la carpeta destino (paso 3).")
             return
+        if mode.get() == "mover" and not dry.get():
+            if not messagebox.askyesno(
+                    "Confirmar movimiento",
+                    "Modo MOVER: los archivos que coincidan saldrán de tus carpetas de origen y pasarán "
+                    "a la carpeta destino.\n\nNo se borra nada ni se pisa nada, y se guarda un registro "
+                    "para poder deshacerlo.\n\n¿Continuar?"):
+                return
         out.delete("1.0", "end")
         open_btn.pack_forget()
         go_btn.state(["disabled"])
@@ -489,7 +607,7 @@ def gui():
         def work():
             ok = False
             try:
-                run(xml, folders, dest, dry.get(), log, alt.get())
+                run(xml, folders, dest, dry.get(), log, alt.get(), mode.get() == "mover")
                 ok = True
             except Exception as e:
                 log(f"ERROR: {e}")
@@ -498,20 +616,43 @@ def gui():
         threading.Thread(target=work, daemon=True).start()
 
     go_btn.configure(command=go)
+
+    def undo_gui():
+        d = filedialog.askdirectory(title="Elige la carpeta destino donde hiciste el movimiento")
+        if not d:
+            return
+        if not messagebox.askyesno("Deshacer", "Los archivos del último movimiento volverán a su "
+                                   "carpeta original.\n\n¿Continuar?"):
+            return
+        out.delete("1.0", "end")
+
+        def work():
+            try:
+                undo(d, log)
+            except Exception as e:
+                log(f"ERROR: {e}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    ttk.Button(root, text="Deshacer último movimiento…", style="Pick.TButton",
+               command=undo_gui).pack(pady=(0, 10))
     root.mainloop()
 
 
 def main():
     if len(sys.argv) == 1:
         return gui()
+    if len(sys.argv) == 3 and sys.argv[1] == "--deshacer":
+        return undo(sys.argv[2])
     ap = argparse.ArgumentParser(description="Copia las canciones de tu colección Rekordbox encontradas en carpetas.")
     ap.add_argument("xml")
     ap.add_argument("destino")
     ap.add_argument("origen", nargs="+")
     ap.add_argument("--simular", action="store_true")
+    ap.add_argument("--mover", action="store_true", help="mueve en vez de copiar (guarda registro para deshacer)")
     ap.add_argument("--alternativas", action="store_true", help="copia tambien las alternativas dudosas a _revisar")
     a = ap.parse_args()
-    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas)
+    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas, a.mover)
 
 
 if __name__ == "__main__":
