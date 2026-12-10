@@ -13,3 +13,6 @@ Por defecto copia. Con "Mover" los archivos coincidentes salen de la carpeta de 
 
 ## Aplicar el título y el nombre del XML
 Opciones "Escribir título del XML en la etiqueta" y "Renombrar archivo como en el XML". Solo se aplican a coincidencias seguras (confianza alta o muy alta y sin varias candidatas parecidas). Solo se cambia la etiqueta TITLE (el resto, como el comentario "Energy N", no se toca). Se escribe en la copia del destino, se verifica leyendo de vuelta y, en modo mover, el original solo se quita si todo salió bien. Si la etiqueta falla (formato sin soporte), el archivo pasa sin etiquetar y queda anotado en el informe. Requiere `mutagen` (`python3 -m pip install mutagen`); la app compilada ya lo trae.
+
+## Cruce con BPM y etiquetas
+El BPM inicial del título del XML (p. ej. "94. LA BARRIA - ...") y el campo AverageBpm no se exigen, pero suman puntos si aparecen en el nombre o en el título del archivo. Si mutagen está instalado, también se lee la etiqueta de título de cada archivo (casilla "Leer también el título de la etiqueta"). El renombrado usa el título del XML: `94. LA BARRIA - WISIN - BREAK - ROBIN RAMOS.mp3`.

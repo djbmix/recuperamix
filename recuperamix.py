@@ -34,6 +34,20 @@ def clean_title(s):
     return re.sub(r"\boriginal mix\b", " ", n).strip()
 
 
+def lead_bpm(text):
+    """BPM al inicio del texto, p. ej. '94. LA BARRIA - ...' -> 94."""
+    m = re.match(r"\s*(\d{2,3})(?!\d)", text or "")
+    if m and 50 <= int(m.group(1)) <= 220:
+        return int(m.group(1))
+    return None
+
+
+def core(s):
+    """Texto normalizado y sin el BPM inicial."""
+    c = clean_title(s)
+    return re.sub(r"^\d{2,3}(?= )", "", c).strip()
+
+
 def read_xml(path):
     root = ET.parse(path).getroot()
     coll = root.find("COLLECTION")
@@ -47,12 +61,23 @@ def read_xml(path):
             size = int(t.get("Size") or 0)
         except ValueError:
             size = 0
+        bpms = set()
+        b = lead_bpm(t.get("Name", ""))
+        if b:
+            bpms.add(b)
+        try:
+            ab = round(float(t.get("AverageBpm") or 0))
+            if 50 <= ab <= 220:
+                bpms.add(ab)
+        except ValueError:
+            pass
         tracks.append({
             "artist": t.get("Artist", ""),
             "name": t.get("Name", ""),
             "file": base,
             "stem": os.path.splitext(base)[0],
             "size": size,
+            "bpms": bpms,
         })
     return tracks
 
@@ -78,48 +103,69 @@ def scan(folders, exclude):
 
 
 class Index:
-    def __init__(self, files):
+    """Indexa cada archivo por su nombre y, si se dispone de ella, por la etiqueta de título."""
+
+    def __init__(self, files, tag_titles=None):
+        tag_titles = tag_titles or {}
         self.files = files
         self.by_stem = defaultdict(list)
-        self.by_clean = defaultdict(list)
+        self.by_core = defaultdict(list)
         self.by_size = defaultdict(list)
-        self.tokens = {}
+        self.views = []          # (índice de archivo, palabras sin BPM, todas las palabras)
         self.inv = defaultdict(set)
+        self.alltok = {}
         for i, (p, size) in enumerate(files):
             stem = os.path.splitext(os.path.basename(p))[0]
             self.by_stem[norm(stem)].append(i)
-            self.by_clean[clean_title(stem)].append(i)
             self.by_size[size].append(i)
-            toks = set(clean_title(stem).split())
-            self.tokens[i] = toks
-            for t in toks:
-                self.inv[t].add(i)
+            texts = [stem]
+            if tag_titles.get(p):
+                texts.append(tag_titles[p])
+            union = set()
+            for tx in texts:
+                c = core(tx)
+                self.by_core[c].append(i)
+                ctoks = set(c.split())
+                atoks = set(clean_title(tx).split())
+                union |= atoks
+                v = len(self.views)
+                self.views.append((i, ctoks, atoks))
+                for tok in ctoks:
+                    self.inv[tok].add(v)
+            self.alltok[i] = union
 
-    def fuzzy(self, artist, title):
-        """Archivos que contienen todas las palabras del artista y del título."""
-        a = set(norm(artist).split())
-        t = set(clean_title(title).split())
-        need = a | t
-        if not t or (not a and len(t) < 3):
+    def fuzzy(self, artist, name):
+        """Archivos que comparten casi todas las palabras del artista y del título.
+        El BPM inicial no se exige: solo suma puntos si aparece."""
+        need = set(core(artist).split()) | set(core(name).split())
+        need.discard("")
+        if len(need) < 2:
             return []
-        lists = []
-        for tok in need:
-            if tok not in self.inv:
-                return []
-            lists.append(self.inv[tok])
-        lists.sort(key=len)
-        cand = set(lists[0])
-        for l in lists[1:]:
-            cand &= l
-            if not cand:
-                return []
-        out = []
-        for i in cand:
-            extra = {x for x in self.tokens[i] if not x.isdigit() or x in need}
-            ratio = len(need) / max(len(extra), 1)
-            if ratio >= 0.5:
-                out.append((i, ratio))
-        return out
+        known = sorted((tok for tok in need if tok in self.inv), key=lambda x: len(self.inv[x]))
+        if len(known) < 2 or len(known) / len(need) < 0.75:
+            return []
+        cand = set()
+        for tok in known[:3]:
+            cand |= self.inv[tok]
+            if len(cand) > 20000:
+                break
+        best = {}
+        for v in cand:
+            i, toks, _ = self.views[v]
+            m = len(need & toks)
+            if m < 2:
+                continue
+            cov = m / len(need)
+            if cov < 0.75:
+                continue
+            extra = {x for x in toks if not x.isdigit() or x in need}
+            prec = m / max(len(extra), 1)
+            if prec < 0.5:
+                continue
+            f = 2 * cov * prec / (cov + prec)
+            if f > best.get(i, 0):
+                best[i] = f
+        return list(best.items())
 
 
 def find_candidates(t, ix):
@@ -135,30 +181,35 @@ def find_candidates(t, ix):
     if k:
         for i in ix.by_stem.get(k, []):
             add(i, 100, "nombre de archivo original")
-    name_c = clean_title(t["name"])
-    if name_c:
-        for i in ix.by_clean.get(name_c, []):
-            add(i, 90, "título = nombre de archivo")
-    both = clean_title(f'{t["artist"]} {t["name"]}')
-    if t["artist"] and both:
-        for i in ix.by_clean.get(both, []):
-            add(i, 90, "artista + título = nombre de archivo")
-    for i, ratio in ix.fuzzy(t["artist"], t["name"]):
-        add(i, 60 + int(20 * ratio), "artista y título dentro del nombre")
+    nc = core(t["name"])
+    if nc:
+        for i in ix.by_core.get(nc, []):
+            add(i, 90, "título del XML = nombre o título del archivo")
+    if t["artist"] and nc:
+        both = (core(t["artist"]) + " " + nc).strip()
+        for i in ix.by_core.get(both, []):
+            add(i, 90, "artista + título = nombre o título del archivo")
+    for i, f in ix.fuzzy(t["artist"], t["name"]):
+        add(i, 50 + int(35 * f), "palabras en común con nombre o título")
 
     sz = t["size"]
     if sz:
         idxs = ix.by_size.get(sz, [])
         if 0 < len(idxs) <= 5:
-            words = {w for w in (set(norm(t["artist"]).split()) | set(clean_title(t["name"]).split()))
+            words = {w for w in (set(core(t["artist"]).split()) | set(nc.split()))
                      if len(w) >= 3 and not w.isdigit()}
             for i in idxs:
-                if i not in found and words & ix.tokens[i]:
+                if i not in found and words & {x for x in ix.alltok[i] if not x.isdigit()}:
                     add(i, 30, "mismo tamaño y palabras en común")
 
+    bp = {str(b) for b in t.get("bpms", ())}
     out = []
     for i, (score, how) in found.items():
         p, size = ix.files[i]
+        notes = []
+        if bp and bp & ix.alltok[i]:
+            score += 10
+            notes.append("BPM coincide")
         sm = ""
         if sz and size == sz:
             score += 50
@@ -166,7 +217,8 @@ def find_candidates(t, ix):
         elif sz and abs(size - sz) / sz <= 0.01:
             score += 15
             sm = "similar (±1%)"
-        out.append({"path": p, "size": size, "score": score, "how": how, "size_match": sm})
+        out.append({"path": p, "size": size, "score": score,
+                    "how": how + (" + " + ", ".join(notes) if notes else ""), "size_match": sm})
     out.sort(key=lambda c: (c["score"], c["size"]), reverse=True)
 
     seen, uniq = {}, []
@@ -282,10 +334,12 @@ def write_title(path, title):
 
 
 def target_name(src, track, rename_xml):
+    """Nombre final del archivo: el título del XML (conservando la extensión real)."""
     base = os.path.basename(src)
-    if not rename_xml or not track["stem"]:
+    if not rename_xml:
         return base
-    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", track["stem"]).strip(" .")
+    stem = track["name"] or track["stem"]
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", stem).strip(" .")
     if not stem:
         return base
     return stem + os.path.splitext(base)[1]
@@ -354,7 +408,7 @@ def _transfer(src, size, dest_dir, name, move, title, log):
 
 
 def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=False,
-        move=False, set_title=False, rename_xml=False):
+        move=False, set_title=False, rename_xml=False, include_medium=False, read_tags=True):
     dest = os.path.abspath(dest)
     for f in folders:
         if os.path.realpath(f) == os.path.realpath(dest):
@@ -368,8 +422,25 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     log("Buscando archivos de audio en las carpetas...")
     files = scan(folders, dest)
     log(f"  {len(files)} archivos de audio encontrados.")
-    log("Cruzando información (nombre, título, artista y tamaño)...")
-    results = match_all(tracks, Index(files))
+    tag_titles = {}
+    if read_tags:
+        try:
+            _need_mutagen()
+            log("Leyendo la etiqueta de título de los archivos (puede tardar un poco)...")
+            for n, (p, _) in enumerate(files, 1):
+                try:
+                    tt = read_title(p)
+                except Exception:
+                    tt = None
+                if tt:
+                    tag_titles[p] = tt
+                if n % 3000 == 0:
+                    log(f"  {n}/{len(files)}")
+            log(f"  {len(tag_titles)} archivos tienen título en la etiqueta.")
+        except ValueError:
+            log("  (mutagen no está instalado: se cruza solo por nombre de archivo.)")
+    log("Cruzando información (nombre, título, artista, BPM y tamaño)...")
+    results = match_all(tracks, Index(files, tag_titles))
     found = [r for r in results if r["best"]]
     missing = [r for r in results if not r["best"]]
     review = [r for r in found if r["review"]]
@@ -377,7 +448,8 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     by_conf = {k: sum(1 for r in found if r["conf"] == k) for k in ("muy alta", "alta", "media", "baja")}
 
     def is_sure(r):
-        return r["conf"] in ("muy alta", "alta") and not r["review"]
+        ok = ("muy alta", "alta", "media") if include_medium else ("muy alta", "alta")
+        return r["conf"] in ok and not r["review"]
 
     sure = sum(1 for r in found if is_sure(r))
     need_meta = set_title or rename_xml
@@ -395,8 +467,13 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     if len(review) > 15:
         log(f"   … y {len(review) - 15} más (están en el informe).")
     if need_meta:
-        log(f"  Coincidencias seguras (confianza alta o muy alta y sin dudas): {sure}. "
-            f"Solo a esas se les aplica el título/nombre del XML.")
+        n_rev = sum(1 for r in found if r["review"])
+        n_med = sum(1 for r in found if not is_sure(r) and not r["review"] and r["conf"] == "media")
+        n_baja = sum(1 for r in found if not is_sure(r) and not r["review"] and r["conf"] == "baja")
+        log(f"  Se aplicará el título/nombre del XML a {sure} coincidencias seguras.")
+        log(f"  NO se aplicará a: {n_rev} con varias coincidencias parecidas, "
+            f"{n_med} de confianza media, {n_baja} de confianza baja"
+            + ("" if include_medium else " (marca «Incluir confianza media» si quieres incluir las medias)") + ".")
 
     verbo = "mover" if move else "copiar"
     if dry_run:
@@ -410,6 +487,7 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     os.makedirs(dest, exist_ok=True)
     done = existed = alts = errors = 0
     n_meta = n_doubt = n_tagerr = 0
+    renamed_shown = 0
     handled, final, meta, moves = set(), {}, {}, []
     for r in found:
         t = r["track"]
@@ -432,6 +510,10 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
             elif res in ("movida", "copiada"):
                 meta[src] = "aplicados"
                 n_meta += 1
+        if res in ("movida", "copiada") and rename_xml and sure_r and renamed_shown < 8 \
+                and target and os.path.basename(target) != os.path.basename(src):
+            log(f"  Renombrada: {os.path.basename(src)}  →  {os.path.basename(target)}")
+            renamed_shown += 1
         if res == "movida":
             done += 1
             moves.append((src, target, json.dumps(old) if tag_ok else ""))
@@ -559,8 +641,8 @@ def gui():
     root = tk.Tk()
     root.title("RecuperaMix")
     root.configure(bg=BG)
-    root.geometry("800x780")
-    root.minsize(740, 680)
+    root.geometry("820x810")
+    root.minsize(760, 700)
 
     st = ttk.Style(root)
     try:
@@ -593,6 +675,8 @@ def gui():
     mode = tk.StringVar(value="copiar")
     settitle = tk.BooleanVar(value=False)
     rename = tk.BooleanVar(value=False)
+    inc_med = tk.BooleanVar(value=False)
+    readtags = tk.BooleanVar(value=True)
 
     ttk.Label(root, text="RecuperaMix", style="Title.TLabel").pack(anchor="w", padx=24, pady=(20, 0))
     ttk.Label(root, text="Cruza tu colección de Rekordbox con tus carpetas y copia solo lo que ya tenías.",
@@ -675,7 +759,9 @@ def gui():
     ttk.Checkbutton(opt, text="Solo simular (no toca nada)", variable=dry).grid(row=0, column=0, sticky="w", padx=(0, 18))
     ttk.Checkbutton(opt, text="Escribir título del XML en la etiqueta", variable=settitle).grid(row=0, column=1, sticky="w")
     ttk.Checkbutton(opt, text="Alternativas dudosas → _revisar (copia)", variable=alt).grid(row=1, column=0, sticky="w", padx=(0, 18), pady=(4, 0))
-    ttk.Checkbutton(opt, text="Renombrar archivo como en el XML", variable=rename).grid(row=1, column=1, sticky="w", pady=(4, 0))
+    ttk.Checkbutton(opt, text="Renombrar archivo con el título del XML", variable=rename).grid(row=1, column=1, sticky="w", pady=(4, 0))
+    ttk.Checkbutton(opt, text="Incluir confianza media al etiquetar/renombrar", variable=inc_med).grid(row=2, column=0, sticky="w", padx=(0, 18), pady=(4, 0))
+    ttk.Checkbutton(opt, text="Leer también el título de la etiqueta", variable=readtags).grid(row=2, column=1, sticky="w", pady=(4, 0))
 
 
     # Botón y progreso
@@ -758,7 +844,7 @@ def gui():
             ok = False
             try:
                 run(xml, folders, dest, dry.get(), log, alt.get(), mode.get() == "mover",
-                    settitle.get(), rename.get())
+                    settitle.get(), rename.get(), inc_med.get(), readtags.get())
                 ok = True
             except Exception as e:
                 log(f"ERROR: {e}")
@@ -801,11 +887,13 @@ def main():
     ap.add_argument("origen", nargs="+")
     ap.add_argument("--simular", action="store_true")
     ap.add_argument("--titulo", action="store_true", help="escribe el titulo del XML en la etiqueta (coincidencias seguras)")
-    ap.add_argument("--renombrar", action="store_true", help="renombra el archivo como en el XML (coincidencias seguras)")
+    ap.add_argument("--renombrar", action="store_true", help="renombra el archivo con el titulo del XML (coincidencias seguras)")
+    ap.add_argument("--media", action="store_true", help="incluye confianza media al etiquetar/renombrar")
+    ap.add_argument("--sin-etiquetas", action="store_true", help="no lee el titulo de la etiqueta de los archivos")
     ap.add_argument("--mover", action="store_true", help="mueve en vez de copiar (guarda registro para deshacer)")
     ap.add_argument("--alternativas", action="store_true", help="copia tambien las alternativas dudosas a _revisar")
     a = ap.parse_args()
-    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas, a.mover, a.titulo, a.renombrar)
+    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas, a.mover, a.titulo, a.renombrar, a.media, not a.sin_etiquetas)
 
 
 if __name__ == "__main__":
