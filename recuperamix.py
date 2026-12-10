@@ -41,11 +41,16 @@ def read_xml(path):
     for t in coll.findall("TRACK"):
         loc = unquote(urlparse(t.get("Location", "")).path)
         base = os.path.basename(loc.replace("\\", "/"))
+        try:
+            size = int(t.get("Size") or 0)
+        except ValueError:
+            size = 0
         tracks.append({
             "artist": t.get("Artist", ""),
             "name": t.get("Name", ""),
             "file": base,
             "stem": os.path.splitext(base)[0],
+            "size": size,
         })
     return tracks
 
@@ -72,19 +77,24 @@ def scan(folders, exclude):
 
 class Index:
     def __init__(self, files):
+        self.files = files
         self.by_stem = defaultdict(list)
+        self.by_clean = defaultdict(list)
+        self.by_size = defaultdict(list)
         self.tokens = {}
         self.inv = defaultdict(set)
         for i, (p, size) in enumerate(files):
             stem = os.path.splitext(os.path.basename(p))[0]
-            self.by_stem[norm(stem)].append((p, size))
+            self.by_stem[norm(stem)].append(i)
+            self.by_clean[clean_title(stem)].append(i)
+            self.by_size[size].append(i)
             toks = set(clean_title(stem).split())
             self.tokens[i] = toks
             for t in toks:
                 self.inv[t].add(i)
-        self.files = files
 
     def fuzzy(self, artist, title):
+        """Archivos que contienen todas las palabras del artista y del título."""
         a = set(norm(artist).split())
         t = set(clean_title(title).split())
         need = a | t
@@ -104,27 +114,91 @@ class Index:
         out = []
         for i in cand:
             extra = {x for x in self.tokens[i] if not x.isdigit() or x in need}
-            if len(need) / max(len(extra), 1) >= 0.5:
-                out.append(self.files[i])
+            ratio = len(need) / max(len(extra), 1)
+            if ratio >= 0.5:
+                out.append((i, ratio))
         return out
 
 
-def best(cands):
-    return max(cands, key=lambda c: c[1]) if cands else None
+def find_candidates(t, ix):
+    """Devuelve todas las candidatas con un puntaje, de mejor a peor."""
+    found = {}
+
+    def add(i, score, how):
+        cur = found.get(i)
+        if cur is None or score > cur[0]:
+            found[i] = (score, how)
+
+    k = norm(t["stem"])
+    if k:
+        for i in ix.by_stem.get(k, []):
+            add(i, 100, "nombre de archivo original")
+    name_c = clean_title(t["name"])
+    if name_c:
+        for i in ix.by_clean.get(name_c, []):
+            add(i, 90, "título = nombre de archivo")
+    both = clean_title(f'{t["artist"]} {t["name"]}')
+    if t["artist"] and both:
+        for i in ix.by_clean.get(both, []):
+            add(i, 90, "artista + título = nombre de archivo")
+    for i, ratio in ix.fuzzy(t["artist"], t["name"]):
+        add(i, 60 + int(20 * ratio), "artista y título dentro del nombre")
+
+    sz = t["size"]
+    if sz:
+        idxs = ix.by_size.get(sz, [])
+        if 0 < len(idxs) <= 5:
+            words = {w for w in (set(norm(t["artist"]).split()) | set(clean_title(t["name"]).split()))
+                     if len(w) >= 3 and not w.isdigit()}
+            for i in idxs:
+                if i not in found and words & ix.tokens[i]:
+                    add(i, 30, "mismo tamaño y palabras en común")
+
+    out = []
+    for i, (score, how) in found.items():
+        p, size = ix.files[i]
+        sm = ""
+        if sz and size == sz:
+            score += 50
+            sm = "idéntico"
+        elif sz and abs(size - sz) / sz <= 0.01:
+            score += 15
+            sm = "similar (±1%)"
+        out.append({"path": p, "size": size, "score": score, "how": how, "size_match": sm})
+    out.sort(key=lambda c: (c["score"], c["size"]), reverse=True)
+
+    seen, uniq = {}, []
+    for c in out:  # copias idénticas en distintas carpetas cuentan como una
+        key = (norm(os.path.splitext(os.path.basename(c["path"]))[0]), c["size"])
+        if key in seen:
+            seen[key]["copies"] += 1
+            continue
+        c["copies"] = 1
+        seen[key] = c
+        uniq.append(c)
+    return uniq
+
+
+def confidence(score):
+    if score >= 130:
+        return "muy alta"
+    if score >= 90:
+        return "alta"
+    if score >= 65:
+        return "media"
+    return "baja"
 
 
 def match_all(tracks, index):
     results = []
     for t in tracks:
-        hit, how = None, ""
-        c = index.by_stem.get(norm(t["stem"])) if t["stem"] else None
-        if c:
-            hit, how = best(c), "exacto (nombre de archivo)"
-        else:
-            c = index.fuzzy(t["artist"], t["name"])
-            if c:
-                hit, how = best(c), "artista + título"
-        results.append((t, hit, how))
+        c = find_candidates(t, index)
+        best = c[0] if c else None
+        review = len(c) >= 2 and c[1]["score"] >= c[0]["score"] - 20
+        results.append({
+            "track": t, "best": best, "others": c[1:], "review": review,
+            "conf": confidence(best["score"]) if best else "",
+        })
     return results
 
 
@@ -143,54 +217,99 @@ def unique_dest(dest_dir, name, size):
         n += 1
 
 
-def run(xml_path, folders, dest, dry_run=False, log=print):
+def _copy(src, size, dest_dir, log):
+    os.makedirs(dest_dir, exist_ok=True)
+    target = unique_dest(dest_dir, os.path.basename(src), size)
+    if target is None:
+        return "existia"
+    try:
+        shutil.copy2(src, target)
+        return "copiada"
+    except OSError as e:
+        log(f"  No se pudo copiar {src}: {e}")
+        return "error"
+
+
+def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=False):
     dest = os.path.abspath(dest)
     for f in folders:
-        fr, dr = os.path.realpath(f), os.path.realpath(dest)
-        if fr == dr:
+        if os.path.realpath(f) == os.path.realpath(dest):
             raise ValueError("La carpeta de destino no puede ser una carpeta de origen.")
     log("Leyendo el XML...")
     tracks = read_xml(xml_path)
-    log(f"  {len(tracks)} pistas en la colección.")
+    con_tam = sum(1 for t in tracks if t["size"])
+    log(f"  {len(tracks)} pistas en la colección ({con_tam} con tamaño registrado).")
     log("Buscando archivos de audio en las carpetas...")
     files = scan(folders, dest)
     log(f"  {len(files)} archivos de audio encontrados.")
-    log("Cruzando información...")
+    log("Cruzando información (nombre, título, artista y tamaño)...")
     results = match_all(tracks, Index(files))
-    found = [r for r in results if r[1]]
-    missing = [r for r in results if not r[1]]
-    log(f"  Coinciden: {len(found)}   Faltan: {len(missing)}")
+    found = [r for r in results if r["best"]]
+    missing = [r for r in results if not r["best"]]
+    review = [r for r in found if r["review"]]
+    size_ok = sum(1 for r in found if r["best"]["size_match"] == "idéntico")
+    by_conf = {k: sum(1 for r in found if r["conf"] == k) for k in ("muy alta", "alta", "media", "baja")}
 
-    if not dry_run:
-        os.makedirs(dest, exist_ok=True)
-    copied = skipped = 0
-    for t, hit, how in found:
-        if dry_run:
-            continue
-        src = hit[0]
-        target = unique_dest(dest, os.path.basename(src), hit[1])
-        if target is None:
-            skipped += 1
-            continue
-        try:
-            shutil.copy2(src, target)
-            copied += 1
-        except OSError as e:
-            log(f"  No se pudo copiar {src}: {e}")
-    if not dry_run:
-        report = os.path.join(dest, "informe_recuperamix.csv")
-        with open(report, "w", newline="", encoding="utf-8-sig") as fh:
-            w = csv.writer(fh)
-            w.writerow(["Artista", "Título", "Estado", "Tipo de coincidencia", "Archivo encontrado"])
-            for t, hit, how in results:
-                w.writerow([t["artist"], t["name"], "ENCONTRADA" if hit else "FALTA", how, hit[0] if hit else ""])
-        with open(os.path.join(dest, "faltan.txt"), "w", encoding="utf-8") as fh:
-            for t, _, _ in missing:
-                fh.write(f'{t["artist"]} - {t["name"]}\n')
-        log(f"Copiadas: {copied}   Ya existían: {skipped}")
-        log(f"Informe y lista de faltantes guardados en: {dest}")
-    else:
+    log("")
+    log(f"Coinciden: {len(found)}    Faltan: {len(missing)}")
+    log(f"  Confianza  muy alta: {by_conf['muy alta']} · alta: {by_conf['alta']} · "
+        f"media: {by_conf['media']} · baja: {by_conf['baja']}")
+    log(f"  Con tamaño idéntico al del XML: {size_ok}")
+    log(f"  Con VARIAS coincidencias parecidas (conviene revisar): {len(review)}")
+    for r in review[:15]:
+        t = r["track"]
+        log(f'   • {t["artist"]} - {t["name"]}: {1 + len(r["others"])} candidatas, '
+            f'elegida {os.path.basename(r["best"]["path"])}')
+    if len(review) > 15:
+        log(f"   … y {len(review) - 15} más (están en el informe).")
+
+    if dry_run:
+        log("")
         log("Simulación: no se copió nada.")
+        return len(found), len(missing)
+
+    os.makedirs(dest, exist_ok=True)
+    copied = existed = alts = 0
+    for r in found:
+        res = _copy(r["best"]["path"], r["best"]["size"], dest, log)
+        copied += res == "copiada"
+        existed += res == "existia"
+        if copy_alternatives and r["review"]:
+            for c in r["others"]:
+                if c["score"] >= r["best"]["score"] - 20:
+                    if _copy(c["path"], c["size"], os.path.join(dest, "_revisar"), log) == "copiada":
+                        alts += 1
+
+    with open(os.path.join(dest, "informe_recuperamix.csv"), "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Artista", "Título", "Estado", "Confianza", "Puntaje", "Motivo", "Tamaño en XML",
+                    "Tamaño del archivo", "Tamaño coincide", "Candidatas", "Revisar",
+                    "Archivo elegido", "Otras candidatas"])
+        for r in results:
+            t, b = r["track"], r["best"]
+            if b:
+                w.writerow([t["artist"], t["name"], "ENCONTRADA", r["conf"], b["score"], b["how"],
+                            t["size"] or "", b["size"], b["size_match"] or "no",
+                            1 + len(r["others"]), "SÍ" if r["review"] else "", b["path"],
+                            " | ".join(c["path"] for c in r["others"][:5])])
+            else:
+                w.writerow([t["artist"], t["name"], "FALTA", "", "", "", t["size"] or "", "", "", 0, "", "", ""])
+    with open(os.path.join(dest, "faltan.txt"), "w", encoding="utf-8") as fh:
+        for r in missing:
+            fh.write(f'{r["track"]["artist"]} - {r["track"]["name"]}\n')
+    with open(os.path.join(dest, "revisar.txt"), "w", encoding="utf-8") as fh:
+        for r in review:
+            t = r["track"]
+            fh.write(f'{t["artist"]} - {t["name"]}  (tamaño XML: {t["size"] or "?"})\n')
+            for n, c in enumerate([r["best"]] + r["others"]):
+                mark = "ELEGIDA " if n == 0 else "alternativa"
+                fh.write(f'   {mark} [{c["score"]} pts, tamaño {c["size"]}'
+                         f'{", tamaño " + c["size_match"] if c["size_match"] else ""}] {c["path"]}\n')
+            fh.write("\n")
+
+    log("")
+    log(f"Copiadas: {copied}   Ya existían: {existed}" + (f"   Alternativas en _revisar: {alts}" if copy_alternatives else ""))
+    log(f"Informe, faltan.txt y revisar.txt guardados en: {dest}")
     return len(found), len(missing)
 
 
@@ -206,8 +325,8 @@ def gui():
     root = tk.Tk()
     root.title("RecuperaMix")
     root.configure(bg=BG)
-    root.geometry("780x740")
-    root.minsize(720, 660)
+    root.geometry("800x800")
+    root.minsize(740, 700)
 
     st = ttk.Style(root)
     try:
@@ -234,6 +353,7 @@ def gui():
 
     xml_var, dest_var = tk.StringVar(), tk.StringVar()
     dry = tk.BooleanVar(value=True)
+    alt = tk.BooleanVar(value=False)
 
     ttk.Label(root, text="RecuperaMix", style="Title.TLabel").pack(anchor="w", padx=24, pady=(20, 0))
     ttk.Label(root, text="Cruza tu colección de Rekordbox con tus carpetas y copia solo lo que ya tenías.",
@@ -307,6 +427,8 @@ def gui():
 
     ttk.Checkbutton(c3, text="Solo simular (no copia nada, solo muestra qué encontraría)",
                     variable=dry).grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+    ttk.Checkbutton(c3, text="Si hay varias coincidencias parecidas, copiar también las alternativas a «_revisar»",
+                    variable=alt).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
     # Botón y progreso
     go_btn = ttk.Button(root, text="Buscar y copiar", style="Go.TButton")
@@ -367,7 +489,7 @@ def gui():
         def work():
             ok = False
             try:
-                run(xml, folders, dest, dry.get(), log)
+                run(xml, folders, dest, dry.get(), log, alt.get())
                 ok = True
             except Exception as e:
                 log(f"ERROR: {e}")
@@ -387,8 +509,9 @@ def main():
     ap.add_argument("destino")
     ap.add_argument("origen", nargs="+")
     ap.add_argument("--simular", action="store_true")
+    ap.add_argument("--alternativas", action="store_true", help="copia tambien las alternativas dudosas a _revisar")
     a = ap.parse_args()
-    run(a.xml, a.origen, a.destino, a.simular)
+    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas)
 
 
 if __name__ == "__main__":
