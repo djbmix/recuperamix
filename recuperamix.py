@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""RecuperaMix: cruza tu colección de Rekordbox (XML) con carpetas de música
-y COPIA a una carpeta aparte las canciones que coinciden.
+"""RecuperaMix: cruza tu colección de Rekordbox (XML) con carpetas de música,
+y copia o mueve a una carpeta aparte las canciones que coinciden,
+poniéndoles el nombre y el título que tienen en el XML.
 
-Seguridad: esta herramienta NUNCA borra, mueve ni modifica archivos de origen.
-Solo lee las carpetas de origen y escribe copias en la carpeta de destino.
+Seguridad: nunca pisa archivos ni borra nada que no haya llegado antes al destino.
+En modo mover guarda un registro para poder deshacer.
 """
 import argparse
 import csv
 import json
-from datetime import datetime
 import os
 import re
 import shutil
@@ -16,11 +16,17 @@ import sys
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from datetime import datetime
 from urllib.parse import unquote, urlparse
 
 AUDIO_EXT = {".mp3", ".wav", ".m4a", ".flac", ".aiff", ".aif", ".aac", ".ogg", ".wma", ".alac"}
+# palabras que casi nunca distinguen una canción de otra y estorban al comparar
+NOISE = {"www", "com", "net", "org", "feat", "ft", "featuring", "official", "audio", "video",
+         "lyrics", "hq", "free", "download"}
+DUDOSA_MIN = 70  # por debajo de este puntaje la coincidencia se considera dudosa
 
 
+# ----------------------------------------------------------------------------- texto
 def norm(s):
     s = unicodedata.normalize("NFKD", s or "")
     s = "".join(c for c in s if not unicodedata.combining(c)).lower()
@@ -30,8 +36,8 @@ def norm(s):
 
 
 def clean_title(s):
-    n = norm(s)
-    return re.sub(r"\boriginal mix\b", " ", n).strip()
+    n = re.sub(r"\boriginal mix\b", " ", norm(s))
+    return " ".join(w for w in n.split() if w not in NOISE)
 
 
 def lead_bpm(text):
@@ -43,11 +49,11 @@ def lead_bpm(text):
 
 
 def core(s):
-    """Texto normalizado y sin el BPM inicial."""
-    c = clean_title(s)
-    return re.sub(r"^\d{2,3}(?= )", "", c).strip()
+    """Texto normalizado y sin el número inicial (BPM o número de pista)."""
+    return re.sub(r"^\d{2,3}(?= )", "", clean_title(s)).strip()
 
 
+# ----------------------------------------------------------------------------- XML y carpetas
 def read_xml(path):
     root = ET.parse(path).getroot()
     coll = root.find("COLLECTION")
@@ -82,12 +88,13 @@ def read_xml(path):
     return tracks
 
 
-def scan(folders, exclude):
+def scan(folders, exclude=None):
     files = []
     exclude = os.path.realpath(exclude) if exclude else None
     for folder in folders:
         for dirpath, dirnames, names in os.walk(folder):
-            if exclude and os.path.realpath(dirpath).startswith(exclude):
+            rp = os.path.realpath(dirpath)
+            if exclude and (rp == exclude or rp.startswith(exclude + os.sep)):
                 dirnames[:] = []
                 continue
             for n in names:
@@ -102,6 +109,69 @@ def scan(folders, exclude):
     return files
 
 
+# ----------------------------------------------------------------------------- etiquetas (mutagen)
+def _need_mutagen():
+    try:
+        import mutagen  # noqa: F401
+    except ImportError:
+        raise ValueError("falta la librería mutagen (python3 -m pip install mutagen)")
+
+
+def _tags_open(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".wav":
+        from mutagen.wave import WAVE
+        return "id3", WAVE(path)
+    if ext in (".aif", ".aiff"):
+        from mutagen.aiff import AIFF
+        return "id3", AIFF(path)
+    from mutagen import File
+    f = File(path, easy=True)
+    if f is None:
+        raise ValueError("formato sin soporte de etiquetas")
+    return "easy", f
+
+
+def read_title(path):
+    kind, f = _tags_open(path)
+    if kind == "id3":
+        fr = f.tags.getall("TIT2") if f.tags is not None else []
+        return str(fr[0]) if fr else None
+    cur = f.get("title") if f.tags is not None else None
+    return cur[0] if cur else None
+
+
+def write_title(path, title):
+    """Escribe el título (o lo borra si title es None). No toca ninguna otra etiqueta.
+    Devuelve el título anterior."""
+    kind, f = _tags_open(path)
+    if kind == "id3":
+        from mutagen.id3 import TIT2
+        if f.tags is None:
+            f.add_tags()
+        fr = f.tags.getall("TIT2")
+        old = str(fr[0]) if fr else None
+        f.tags.delall("TIT2")
+        if title is not None:
+            f.tags.add(TIT2(encoding=3, text=[title]))
+        f.save()
+        return old
+    if f.tags is None:
+        f.add_tags()
+    cur = f.get("title")
+    old = cur[0] if cur else None
+    if title is None:
+        try:
+            del f["title"]
+        except KeyError:
+            pass
+    else:
+        f["title"] = [title]
+    f.save()
+    return old
+
+
+# ----------------------------------------------------------------------------- cruce
 class Index:
     """Indexa cada archivo por su nombre y, si se dispone de ella, por la etiqueta de título."""
 
@@ -111,7 +181,7 @@ class Index:
         self.by_stem = defaultdict(list)
         self.by_core = defaultdict(list)
         self.by_size = defaultdict(list)
-        self.views = []          # (índice de archivo, palabras sin BPM, todas las palabras)
+        self.views = []          # (índice de archivo, palabras sin número inicial, todas las palabras)
         self.inv = defaultdict(set)
         self.alltok = {}
         for i, (p, size) in enumerate(files):
@@ -136,13 +206,13 @@ class Index:
 
     def fuzzy(self, artist, name):
         """Archivos que comparten casi todas las palabras del artista y del título.
-        El BPM inicial no se exige: solo suma puntos si aparece."""
+        El número inicial (BPM) no se exige: solo suma puntos si aparece."""
         need = set(core(artist).split()) | set(core(name).split())
         need.discard("")
         if len(need) < 2:
             return []
         known = sorted((tok for tok in need if tok in self.inv), key=lambda x: len(self.inv[x]))
-        if len(known) < 2 or len(known) / len(need) < 0.75:
+        if len(known) < 2 or len(known) / len(need) < 0.7:
             return []
         cand = set()
         for tok in known[:3]:
@@ -156,11 +226,11 @@ class Index:
             if m < 2:
                 continue
             cov = m / len(need)
-            if cov < 0.75:
+            if cov < 0.7:
                 continue
             extra = {x for x in toks if not x.isdigit() or x in need}
             prec = m / max(len(extra), 1)
-            if prec < 0.5:
+            if prec < 0.4:
                 continue
             f = 2 * cov * prec / (cov + prec)
             if f > best.get(i, 0):
@@ -180,7 +250,11 @@ def find_candidates(t, ix):
     k = norm(t["stem"])
     if k:
         for i in ix.by_stem.get(k, []):
-            add(i, 100, "nombre de archivo original")
+            add(i, 100, "nombre de archivo del XML")
+    sc = core(t["stem"])
+    if sc:
+        for i in ix.by_core.get(sc, []):
+            add(i, 95, "nombre de archivo del XML (sin número inicial)")
     nc = core(t["name"])
     if nc:
         for i in ix.by_core.get(nc, []):
@@ -191,6 +265,9 @@ def find_candidates(t, ix):
             add(i, 90, "artista + título = nombre o título del archivo")
     for i, f in ix.fuzzy(t["artist"], t["name"]):
         add(i, 50 + int(35 * f), "palabras en común con nombre o título")
+    if t["stem"]:
+        for i, f in ix.fuzzy("", t["stem"]):
+            add(i, 50 + int(35 * f), "palabras en común con el nombre de archivo del XML")
 
     sz = t["size"]
     if sz:
@@ -251,17 +328,37 @@ def match_all(tracks, index):
         review = len(c) >= 2 and c[1]["score"] >= c[0]["score"] - 20
         results.append({
             "track": t, "best": best, "others": c[1:], "review": review,
-            "conf": confidence(best["score"]) if best else "",
+            "conf": confidence(best["score"]) if best else "", "in_dest": None,
         })
     return results
 
 
-def unique_dest(dest_dir, name, size):
+def is_dudosa(r):
+    return bool(r["best"]) and (r["review"] or r["best"]["score"] < DUDOSA_MIN)
+
+
+# ----------------------------------------------------------------------------- transferencia
+def target_name(src, track):
+    """Nombre final: el nombre de archivo del XML (o su título), con la extensión real."""
+    base = os.path.basename(src)
+    stem = track["stem"] or track["name"]
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", stem).strip(" .")
+    if not stem:
+        return base
+    return stem + os.path.splitext(base)[1]
+
+
+def unique_dest(dest_dir, name, size, loose=False, created=None):
+    """Ruta libre en el destino, o None si ya está ahí.
+    loose: al renombrar el tamaño cambia, así que un mismo nombre de una pasada anterior cuenta como ya presente."""
     target = os.path.join(dest_dir, name)
     if not os.path.exists(target):
         return target
-    if os.path.getsize(target) == size:
-        return None  # ya está copiado
+    if loose:
+        if created is None or target not in created:
+            return None
+    elif os.path.getsize(target) == size:
+        return None
     stem, ext = os.path.splitext(name)
     n = 2
     while True:
@@ -271,110 +368,25 @@ def unique_dest(dest_dir, name, size):
         n += 1
 
 
-def _need_mutagen():
-    try:
-        import mutagen  # noqa: F401
-    except ImportError:
-        raise ValueError("Para escribir etiquetas falta la librería mutagen. "
-                         "En la terminal ejecuta: python3 -m pip install mutagen")
-
-
-def _tags_open(path):
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".wav":
-        from mutagen.wave import WAVE
-        return "id3", WAVE(path)
-    if ext in (".aif", ".aiff"):
-        from mutagen.aiff import AIFF
-        return "id3", AIFF(path)
-    from mutagen import File
-    f = File(path, easy=True)
-    if f is None:
-        raise ValueError("formato sin soporte de etiquetas")
-    return "easy", f
-
-
-def read_title(path):
-    kind, f = _tags_open(path)
-    if kind == "id3":
-        fr = f.tags.getall("TIT2") if f.tags is not None else []
-        return str(fr[0]) if fr else None
-    cur = f.get("title") if f.tags is not None else None
-    return cur[0] if cur else None
-
-
-def write_title(path, title):
-    """Escribe el título (o lo borra si title es None). No toca ninguna otra etiqueta.
-    Devuelve el título anterior."""
-    kind, f = _tags_open(path)
-    if kind == "id3":
-        from mutagen.id3 import TIT2
-        if f.tags is None:
-            f.add_tags()
-        fr = f.tags.getall("TIT2")
-        old = str(fr[0]) if fr else None
-        f.tags.delall("TIT2")
-        if title is not None:
-            f.tags.add(TIT2(encoding=3, text=[title]))
-        f.save()
-        return old
-    if f.tags is None:
-        f.add_tags()
-    cur = f.get("title")
-    old = cur[0] if cur else None
-    if title is None:
-        try:
-            del f["title"]
-        except KeyError:
-            pass
-    else:
-        f["title"] = [title]
-    f.save()
-    return old
-
-
-def target_name(src, track, rename_xml):
-    """Nombre final del archivo: el título del XML (conservando la extensión real)."""
-    base = os.path.basename(src)
-    if not rename_xml:
-        return base
-    stem = track["name"] or track["stem"]
-    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", stem).strip(" .")
-    if not stem:
-        return base
-    return stem + os.path.splitext(base)[1]
-
-
-def _copy(src, size, dest_dir, log):
-    """Copia sin pisar nada. Devuelve (estado, ruta_en_destino)."""
-    os.makedirs(dest_dir, exist_ok=True)
-    target = unique_dest(dest_dir, os.path.basename(src), size)
-    if target is None:
-        return "existia", os.path.join(dest_dir, os.path.basename(src))
-    try:
-        shutil.copy2(src, target)
-        return "copiada", target
-    except OSError as e:
-        log(f"  No se pudo copiar {src}: {e}")
-        return "error", None
-
-
-def _transfer(src, size, dest_dir, name, move, title, log):
+def _transfer(src, size, dest_dir, name, move, title, log, loose, created):
     """Copia o mueve src a dest_dir/name sin pisar nada.
-    Si title no es None, lo escribe en la COPIA y lo verifica; el original solo se quita
+    Si title no es None lo escribe en la COPIA y lo verifica; el original solo se quita
     (en modo mover) cuando todo salió bien. Si la etiqueta falla, el archivo pasa igualmente sin etiquetar.
     Devuelve (estado, ruta_destino, titulo_anterior, etiqueta_ok)."""
     os.makedirs(dest_dir, exist_ok=True)
-    target = unique_dest(dest_dir, name, size)
+    target = unique_dest(dest_dir, name, size, loose, created)
     if target is None:
         return "existia", os.path.join(dest_dir, name), None, None
     try:
         if move and title is None and os.stat(src).st_dev == os.stat(dest_dir).st_dev:
             os.rename(src, target)
+            created.add(target)
             return "movida", target, None, None
         shutil.copy2(src, target)
+        created.add(target)
         if os.path.getsize(target) != os.path.getsize(src):
             os.remove(target)
+            created.discard(target)
             log(f"  No se transfirió {os.path.basename(src)}: el tamaño no coincidió tras copiar. El original sigue en su sitio.")
             return "error", None, None, None
         old, tag_ok = None, None
@@ -407,127 +419,133 @@ def _transfer(src, size, dest_dir, name, move, title, log):
     return "copiada", target, old, tag_ok
 
 
-def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=False,
-        move=False, set_title=False, rename_xml=False, include_medium=False, read_tags=True):
+def _load_tag_titles(files, log):
+    tags = {}
+    for n, (p, _) in enumerate(files, 1):
+        try:
+            tt = read_title(p)
+        except Exception:
+            tt = None
+        if tt:
+            tags[p] = tt
+        if n % 3000 == 0:
+            log(f"  {n}/{len(files)}")
+    return tags
+
+
+# ----------------------------------------------------------------------------- ejecución
+def run(xml_path, folders, dest, dry_run=False, log=print, move=False, rename=False):
     dest = os.path.abspath(dest)
     for f in folders:
         if os.path.realpath(f) == os.path.realpath(dest):
             raise ValueError("La carpeta de destino no puede ser una carpeta de origen.")
-    if set_title:
+    rename = rename or move          # al mover siempre se renombra
+    try:
         _need_mutagen()
+        mutagen_ok = True
+    except ValueError:
+        mutagen_ok = False
+
     log("Leyendo el XML...")
     tracks = read_xml(xml_path)
-    con_tam = sum(1 for t in tracks if t["size"])
-    log(f"  {len(tracks)} pistas en la colección ({con_tam} con tamaño registrado).")
-    log("Buscando archivos de audio en las carpetas...")
-    files = scan(folders, dest)
-    log(f"  {len(files)} archivos de audio encontrados.")
+    log(f"  {len(tracks)} pistas en la colección.")
+    log("Buscando archivos de audio...")
+    src_files = scan(folders, dest)
+    dest_files = scan([dest]) if os.path.isdir(dest) else []
+    log(f"  {len(src_files)} en las carpetas de origen, {len(dest_files)} ya en la carpeta destino.")
     tag_titles = {}
-    if read_tags:
-        try:
-            _need_mutagen()
-            log("Leyendo la etiqueta de título de los archivos (puede tardar un poco)...")
-            for n, (p, _) in enumerate(files, 1):
-                try:
-                    tt = read_title(p)
-                except Exception:
-                    tt = None
-                if tt:
-                    tag_titles[p] = tt
-                if n % 3000 == 0:
-                    log(f"  {n}/{len(files)}")
-            log(f"  {len(tag_titles)} archivos tienen título en la etiqueta.")
-        except ValueError:
-            log("  (mutagen no está instalado: se cruza solo por nombre de archivo.)")
+    if mutagen_ok:
+        log("Leyendo el título de las etiquetas (puede tardar un poco)...")
+        tag_titles = _load_tag_titles(src_files + dest_files, log)
+    elif rename:
+        log("  (mutagen no está instalado: se renombrarán los archivos pero no se escribirá el título en la etiqueta.)")
+
     log("Cruzando información (nombre, título, artista, BPM y tamaño)...")
-    results = match_all(tracks, Index(files, tag_titles))
+    results = match_all(tracks, Index(src_files, tag_titles))
+    if dest_files:
+        dix = Index(dest_files, tag_titles)
+        for r in results:
+            if not r["best"]:
+                c = find_candidates(r["track"], dix)
+                if c and c[0]["score"] >= DUDOSA_MIN:
+                    r["in_dest"] = c[0]["path"]
+
     found = [r for r in results if r["best"]]
-    missing = [r for r in results if not r["best"]]
-    review = [r for r in found if r["review"]]
+    dud = [r for r in found if is_dudosa(r)]
+    sure = [r for r in found if not is_dudosa(r)]
+    in_dest = [r for r in results if not r["best"] and r["in_dest"]]
+    missing = [r for r in results if not r["best"] and not r["in_dest"]]
     size_ok = sum(1 for r in found if r["best"]["size_match"] == "idéntico")
-    by_conf = {k: sum(1 for r in found if r["conf"] == k) for k in ("muy alta", "alta", "media", "baja")}
-
-    def is_sure(r):
-        ok = ("muy alta", "alta", "media") if include_medium else ("muy alta", "alta")
-        return r["conf"] in ok and not r["review"]
-
-    sure = sum(1 for r in found if is_sure(r))
-    need_meta = set_title or rename_xml
 
     log("")
-    log(f"Coinciden: {len(found)}    Faltan: {len(missing)}")
-    log(f"  Confianza  muy alta: {by_conf['muy alta']} · alta: {by_conf['alta']} · "
-        f"media: {by_conf['media']} · baja: {by_conf['baja']}")
+    log(f"Coinciden: {len(found)}  (seguras: {len(sure)} · dudosas: {len(dud)})")
+    log(f"Ya estaban en el destino: {len(in_dest)}      Faltan: {len(missing)}")
     log(f"  Con tamaño idéntico al del XML: {size_ok}")
-    log(f"  Con VARIAS coincidencias parecidas (conviene revisar): {len(review)}")
-    for r in review[:15]:
+    for r in dud[:12]:
         t = r["track"]
-        log(f'   • {t["artist"]} - {t["name"]}: {1 + len(r["others"])} candidatas, '
-            f'elegida {os.path.basename(r["best"]["path"])}')
-    if len(review) > 15:
-        log(f"   … y {len(review) - 15} más (están en el informe).")
-    if need_meta:
-        n_rev = sum(1 for r in found if r["review"])
-        n_med = sum(1 for r in found if not is_sure(r) and not r["review"] and r["conf"] == "media")
-        n_baja = sum(1 for r in found if not is_sure(r) and not r["review"] and r["conf"] == "baja")
-        log(f"  Se aplicará el título/nombre del XML a {sure} coincidencias seguras.")
-        log(f"  NO se aplicará a: {n_rev} con varias coincidencias parecidas, "
-            f"{n_med} de confianza media, {n_baja} de confianza baja"
-            + ("" if include_medium else " (marca «Incluir confianza media» si quieres incluir las medias)") + ".")
+        motivo = f'{1 + len(r["others"])} candidatas parecidas' if r["review"] else "coincidencia débil"
+        log(f'   ? {t["artist"]} - {t["name"]}: {motivo}')
+    if len(dud) > 12:
+        log(f"   … y {len(dud) - 12} dudosas más (están en revisar.txt).")
 
-    verbo = "mover" if move else "copiar"
     if dry_run:
-        n = len({r["best"]["path"] for r in found})
+        n = len({r["best"]["path"] for r in sure})
         log("")
-        log(f"Simulación: se podrían {verbo} {n} archivos"
-            + (f" y aplicar el título/nombre del XML a {sure}" if need_meta else "")
+        log(f'Simulación: se {"moverían" if move else "copiarían"} {n} archivos seguros'
+            + (" y se renombrarían con el nombre y título del XML" if rename else "")
+            + (f"; {len(dud)} dudosos se quedarían en el origen para revisar" if move and dud else "")
             + ". No se tocó nada.")
         return len(found), len(missing)
 
     os.makedirs(dest, exist_ok=True)
-    done = existed = alts = errors = 0
-    n_meta = n_doubt = n_tagerr = 0
-    renamed_shown = 0
-    handled, final, meta, moves = set(), {}, {}, []
+    handled, created, result_txt, final, moves = set(), set(), {}, {}, []
+    done = existed = errors = n_ren = n_same = n_tagerr = left = 0
+    shown = 0
     for r in found:
         t = r["track"]
         src, size = r["best"]["path"], r["best"]["size"]
         if src in handled:
             continue
         handled.add(src)
-        sure_r = is_sure(r)
-        name = target_name(src, t, rename_xml and sure_r)
-        title = t["name"] if (set_title and sure_r and t["name"]) else None
-        res, target, old, tag_ok = _transfer(src, size, dest, name, move, title, log)
+        d = is_dudosa(r)
+        if d and move:
+            result_txt[src] = "NO se movió: coincidencia dudosa, sigue en el origen para revisar"
+            left += 1
+            continue
+        do_ren = rename and not d
+        name = target_name(src, t) if do_ren else os.path.basename(src)
+        title = None
+        if do_ren and mutagen_ok and t["name"] and tag_titles.get(src) != t["name"]:
+            title = t["name"]
+        res, target, old, tag_ok = _transfer(src, size, dest, name, move, title, log, do_ren, created)
         final[src] = target
-        if need_meta:
-            if not sure_r:
-                meta[src] = "NO (confianza insuficiente o varias coincidencias)"
-                n_doubt += 1
-            elif tag_ok is False:
-                meta[src] = "etiqueta NO (error)" + (", nombre sí" if rename_xml else "")
+        verb = "movida" if move else "copiada"
+        if res in ("movida", "copiada"):
+            done += 1
+            changed = name != os.path.basename(src) or (title is not None and tag_ok)
+            if do_ren and changed:
+                n_ren += 1
+                txt = f"{verb} y renombrada"
+                if shown < 8 and target and os.path.basename(target) != os.path.basename(src):
+                    log(f"  {os.path.basename(src)}  →  {os.path.basename(target)}")
+                    shown += 1
+            elif do_ren:
+                n_same += 1
+                txt = f"{verb} (ya tenía el nombre y título del XML)"
+            else:
+                txt = f"{verb} sin cambios (dudosa)" if d else verb
+            if tag_ok is False:
                 n_tagerr += 1
-            elif res in ("movida", "copiada"):
-                meta[src] = "aplicados"
-                n_meta += 1
-        if res in ("movida", "copiada") and rename_xml and sure_r and renamed_shown < 8 \
-                and target and os.path.basename(target) != os.path.basename(src):
-            log(f"  Renombrada: {os.path.basename(src)}  →  {os.path.basename(target)}")
-            renamed_shown += 1
-        if res == "movida":
-            done += 1
-            moves.append((src, target, json.dumps(old) if tag_ok else ""))
-        elif res == "copiada":
-            done += 1
+                txt += " · título NO escrito (error)"
+            result_txt[src] = txt
+            if res == "movida":
+                moves.append((src, target, json.dumps(old) if tag_ok else ""))
         elif res == "existia":
             existed += 1
+            result_txt[src] = "ya estaba en el destino (no se duplicó; el original sigue en el origen)"
         else:
             errors += 1
-        if copy_alternatives and r["review"]:
-            for c in r["others"]:
-                if c["score"] >= r["best"]["score"] - 20:
-                    if _copy(c["path"], c["size"], os.path.join(dest, "_revisar"), log)[0] == "copiada":
-                        alts += 1
+            result_txt[src] = "ERROR (ver mensajes)"
 
     move_log = None
     if moves:
@@ -540,43 +558,41 @@ def run(xml_path, folders, dest, dry_run=False, log=print, copy_alternatives=Fal
     with open(os.path.join(dest, "informe_recuperamix.csv"), "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
         w.writerow(["Artista", "Título", "Estado", "Confianza", "Puntaje", "Motivo", "Tamaño en XML",
-                    "Tamaño del archivo", "Tamaño coincide", "Candidatas", "Revisar",
-                    "Archivo elegido (origen)", "Archivo en destino", "Título/nombre del XML aplicados",
-                    "Otras candidatas"])
+                    "Tamaño del archivo", "Tamaño coincide", "Candidatas", "Dudosa",
+                    "Archivo encontrado (origen)", "Archivo en destino", "Resultado", "Otras candidatas"])
         for r in results:
             t, b = r["track"], r["best"]
             if b:
                 w.writerow([t["artist"], t["name"], "ENCONTRADA", r["conf"], b["score"], b["how"],
                             t["size"] or "", b["size"], b["size_match"] or "no",
-                            1 + len(r["others"]), "SÍ" if r["review"] else "", b["path"],
-                            final.get(b["path"]) or "", meta.get(b["path"], ""),
+                            1 + len(r["others"]), "SÍ" if is_dudosa(r) else "", b["path"],
+                            final.get(b["path"]) or "", result_txt.get(b["path"], ""),
                             " | ".join(c["path"] for c in r["others"][:5])])
+            elif r["in_dest"]:
+                w.writerow([t["artist"], t["name"], "YA EN DESTINO", "", "", "", t["size"] or "", "", "", 0, "",
+                            "", r["in_dest"], "ya estaba en el destino", ""])
             else:
                 w.writerow([t["artist"], t["name"], "FALTA", "", "", "", t["size"] or "", "", "", 0, "", "", "", "", ""])
     with open(os.path.join(dest, "faltan.txt"), "w", encoding="utf-8") as fh:
         for r in missing:
             fh.write(f'{r["track"]["artist"]} - {r["track"]["name"]}\n')
     with open(os.path.join(dest, "revisar.txt"), "w", encoding="utf-8") as fh:
-        for r in review:
+        for r in dud:
             t = r["track"]
             fh.write(f'{t["artist"]} - {t["name"]}  (tamaño XML: {t["size"] or "?"})\n')
             for n, c in enumerate([r["best"]] + r["others"]):
-                mark = "ELEGIDA " if n == 0 else "alternativa"
-                fh.write(f'   {mark} [{c["score"]} pts, tamaño {c["size"]}'
+                mark = "MEJOR       " if n == 0 else "alternativa  "
+                fh.write(f'   {mark}[{c["score"]} pts, tamaño {c["size"]}'
                          f'{", tamaño " + c["size_match"] if c["size_match"] else ""}] {c["path"]}\n')
             fh.write("\n")
 
     log("")
-    log(f'{"Movidas" if move else "Copiadas"}: {done}   Ya existían en destino: {existed}'
-        + (f"   Errores: {errors}" if errors else "")
-        + (f"   Alternativas copiadas a _revisar: {alts}" if copy_alternatives else ""))
-    if need_meta:
-        log(f"Título/nombre del XML aplicados: {n_meta}   Omitidos por duda: {n_doubt}"
-            + (f"   Con error de etiqueta: {n_tagerr}" if n_tagerr else ""))
+    log(f'{"Movidas" if move else "Copiadas"}: {done}  (renombradas: {n_ren}, sin cambios de nombre: {n_same})'
+        f'   Ya estaban en destino: {existed}' + (f"   Errores: {errors}" if errors else ""))
+    if n_tagerr:
+        log(f"  {n_tagerr} se transfirieron pero sin poder escribir el título en la etiqueta.")
     if move:
-        log("Lo que no coincidió sigue en tus carpetas de origen, para que lo revises.")
-        if existed:
-            log("Los que 'ya existían en destino' NO se movieron: el original sigue en su carpeta.")
+        log(f"Quedan en el origen: {left} dudosas para revisar, más todo lo que no coincidió.")
         if move_log:
             log(f"Registro para deshacer: {os.path.basename(move_log)}")
     log(f"Informe, faltan.txt y revisar.txt guardados en: {dest}")
@@ -629,6 +645,7 @@ def undo(dest, log=print):
     log(f"Devueltos a su sitio: {back}   Omitidos: {skipped}")
 
 
+# ----------------------------------------------------------------------------- ventana
 def gui():
     import subprocess
     import threading
@@ -636,13 +653,13 @@ def gui():
     from tkinter import filedialog, messagebox, ttk
 
     BG, CARD, FG, MUTED = "#12141a", "#1c1f29", "#eceef4", "#8b90a3"
-    ACC, ACC2, OK, WARN = "#7c5cff", "#6746e6", "#3ddc97", "#ffb454"
+    ACC, ACC2 = "#7c5cff", "#6746e6"
 
     root = tk.Tk()
     root.title("RecuperaMix")
     root.configure(bg=BG)
-    root.geometry("820x810")
-    root.minsize(760, 700)
+    root.geometry("800x740")
+    root.minsize(740, 660)
 
     st = ttk.Style(root)
     try:
@@ -664,23 +681,19 @@ def gui():
                  padding=(20, 12), font=("Helvetica", 14, "bold"))
     st.map("Go.TButton", background=[("active", ACC2), ("disabled", "#3a3d4a")])
     st.configure("TCheckbutton", background=CARD, foreground=FG, font=("Helvetica", 12))
-    st.map("TCheckbutton", background=[("active", CARD)])
+    st.map("TCheckbutton", background=[("active", CARD)], foreground=[("disabled", MUTED)])
     st.configure("TRadiobutton", background=CARD, foreground=FG, font=("Helvetica", 12))
     st.map("TRadiobutton", background=[("active", CARD)])
     st.configure("TProgressbar", troughcolor=CARD, background=ACC, borderwidth=0, thickness=8)
 
     xml_var, dest_var = tk.StringVar(), tk.StringVar()
     dry = tk.BooleanVar(value=True)
-    alt = tk.BooleanVar(value=False)
     mode = tk.StringVar(value="copiar")
-    settitle = tk.BooleanVar(value=False)
     rename = tk.BooleanVar(value=False)
-    inc_med = tk.BooleanVar(value=False)
-    readtags = tk.BooleanVar(value=True)
 
-    ttk.Label(root, text="RecuperaMix", style="Title.TLabel").pack(anchor="w", padx=24, pady=(20, 0))
-    ttk.Label(root, text="Cruza tu colección de Rekordbox con tus carpetas y copia solo lo que ya tenías.",
-              style="Sub.TLabel").pack(anchor="w", padx=24, pady=(0, 14))
+    ttk.Label(root, text="RecuperaMix", style="Title.TLabel").pack(anchor="w", padx=24, pady=(18, 0))
+    ttk.Label(root, text="Cruza tu colección de Rekordbox con tus carpetas y lleva a una carpeta solo lo que ya tenías.",
+              style="Sub.TLabel").pack(anchor="w", padx=24, pady=(0, 12))
 
     def card():
         f = ttk.Frame(root, style="Card.TFrame", padding=14)
@@ -693,7 +706,6 @@ def gui():
                         relief="flat", highlightthickness=1, highlightbackground="#2a2e3d",
                         highlightcolor=ACC, font=("Helvetica", 12))
 
-    # Paso 1: XML
     c1 = card()
     ttk.Label(c1, text="1", style="Step.TLabel").grid(row=0, column=0, sticky="w")
     ttk.Label(c1, text="Archivo XML de Rekordbox", style="Card.TLabel").grid(row=0, column=1, sticky="w")
@@ -710,7 +722,6 @@ def gui():
               style="Muted.TLabel").grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
     c1.columnconfigure(0, weight=1)
 
-    # Paso 2: origen
     c2 = card()
     ttk.Label(c2, text="2", style="Step.TLabel").grid(row=0, column=0, sticky="w")
     ttk.Label(c2, text="Carpetas con música (donde buscar)", style="Card.TLabel").grid(row=0, column=1, sticky="w")
@@ -734,10 +745,9 @@ def gui():
     ttk.Button(side, text="Quitar", style="Pick.TButton", command=rem).pack(fill="x", pady=(6, 0))
     c2.columnconfigure(0, weight=1)
 
-    # Paso 3: destino
     c3 = card()
     ttk.Label(c3, text="3", style="Step.TLabel").grid(row=0, column=0, sticky="w")
-    ttk.Label(c3, text="Carpeta donde se copiarán las canciones", style="Card.TLabel").grid(row=0, column=1, sticky="w")
+    ttk.Label(c3, text="Carpeta destino y qué hacer", style="Card.TLabel").grid(row=0, column=1, sticky="w")
     entry(c3, dest_var).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0), ipady=6, padx=(0, 10))
 
     def pick_dest():
@@ -750,34 +760,40 @@ def gui():
 
     mf = ttk.Frame(c3, style="Card.TFrame")
     mf.grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
-    ttk.Label(mf, text="Qué hacer con las coincidencias:", style="Card.TLabel").pack(side="left", padx=(0, 10))
-    ttk.Radiobutton(mf, text="Copiar", variable=mode, value="copiar").pack(side="left", padx=(0, 10))
-    ttk.Radiobutton(mf, text="Mover (las saca de la carpeta de origen)", variable=mode,
+    ttk.Radiobutton(mf, text="Copiar", variable=mode, value="copiar").pack(side="left", padx=(0, 16))
+    ttk.Radiobutton(mf, text="Mover (saca las coincidencias de la carpeta de origen)", variable=mode,
                     value="mover").pack(side="left")
-    opt = ttk.Frame(c3, style="Card.TFrame")
-    opt.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
-    ttk.Checkbutton(opt, text="Solo simular (no toca nada)", variable=dry).grid(row=0, column=0, sticky="w", padx=(0, 18))
-    ttk.Checkbutton(opt, text="Escribir título del XML en la etiqueta", variable=settitle).grid(row=0, column=1, sticky="w")
-    ttk.Checkbutton(opt, text="Alternativas dudosas → _revisar (copia)", variable=alt).grid(row=1, column=0, sticky="w", padx=(0, 18), pady=(4, 0))
-    ttk.Checkbutton(opt, text="Renombrar archivo con el título del XML", variable=rename).grid(row=1, column=1, sticky="w", pady=(4, 0))
-    ttk.Checkbutton(opt, text="Incluir confianza media al etiquetar/renombrar", variable=inc_med).grid(row=2, column=0, sticky="w", padx=(0, 18), pady=(4, 0))
-    ttk.Checkbutton(opt, text="Leer también el título de la etiqueta", variable=readtags).grid(row=2, column=1, sticky="w", pady=(4, 0))
 
+    of = ttk.Frame(c3, style="Card.TFrame")
+    of.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    ttk.Checkbutton(of, text="Solo simular (no toca nada)", variable=dry).pack(side="left", padx=(0, 20))
+    cb_rename = ttk.Checkbutton(of, text="Renombrar con el nombre y título del XML", variable=rename)
+    cb_rename.pack(side="left")
+    ttk.Label(c3, text="Al mover, el renombrado es obligatorio y lo dudoso se queda en el origen para que lo revises.",
+              style="Muted.TLabel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-    # Botón y progreso
     go_btn = ttk.Button(root, text="Buscar y copiar", style="Go.TButton")
     go_btn.pack(fill="x", padx=24, pady=(12, 4))
-    mode.trace_add("write", lambda *a: go_btn.configure(
-        text="Buscar y mover" if mode.get() == "mover" else "Buscar y copiar"))
     bar = ttk.Progressbar(root, mode="indeterminate")
     bar.pack(fill="x", padx=24, pady=(2, 4))
 
-    out = tk.Text(root, height=5, bg=CARD, fg=FG, relief="flat", font=("Menlo", 11),
+    out = tk.Text(root, height=7, bg=CARD, fg=FG, relief="flat", font=("Menlo", 11),
                   highlightthickness=0, padx=10, pady=8, wrap="word")
     out.pack(fill="both", expand=True, padx=24, pady=(4, 8))
     out.insert("end", "Elige el XML, las carpetas de origen y el destino. Empieza con «Solo simular».\n")
 
     open_btn = ttk.Button(root, text="Abrir carpeta destino", style="Pick.TButton")
+
+    def on_mode(*_):
+        if mode.get() == "mover":
+            go_btn.configure(text="Buscar y mover")
+            rename.set(True)
+            cb_rename.state(["disabled"])
+        else:
+            go_btn.configure(text="Buscar y copiar")
+            cb_rename.state(["!disabled"])
+
+    mode.trace_add("write", on_mode)
 
     def log(m):
         def _w():
@@ -820,20 +836,9 @@ def gui():
         if mode.get() == "mover" and not dry.get():
             if not messagebox.askyesno(
                     "Confirmar movimiento",
-                    "Modo MOVER: los archivos que coincidan saldrán de tus carpetas de origen y pasarán "
-                    "a la carpeta destino.\n\nNo se borra nada ni se pisa nada, y se guarda un registro "
-                    "para poder deshacerlo.\n\n¿Continuar?"):
-                return
-        if (settitle.get() or rename.get()) and not dry.get():
-            quien = ("Como estás en modo MOVER, el archivo que llegue al destino será el único y quedará "
-                     "con los cambios (el título anterior se guarda en el registro para poder deshacer)."
-                     if mode.get() == "mover" else
-                     "Los cambios se aplican solo a las COPIAS del destino; tus originales no se tocan.")
-            if not messagebox.askyesno(
-                    "Confirmar cambios en los archivos",
-                    "Se pondrá el título y/o el nombre del archivo como están en el XML, SOLO en las "
-                    "coincidencias seguras (confianza alta o muy alta y sin dudas).\n\n" + quien +
-                    "\n\n¿Continuar?"):
+                    "Modo MOVER: las coincidencias seguras saldrán de tus carpetas de origen y llegarán a la "
+                    "carpeta destino con el nombre y el título del XML.\n\nLo dudoso se queda donde está. "
+                    "No se pisa nada y se guarda un registro para poder deshacerlo.\n\n¿Continuar?"):
                 return
         out.delete("1.0", "end")
         open_btn.pack_forget()
@@ -843,8 +848,7 @@ def gui():
         def work():
             ok = False
             try:
-                run(xml, folders, dest, dry.get(), log, alt.get(), mode.get() == "mover",
-                    settitle.get(), rename.get(), inc_med.get(), readtags.get())
+                run(xml, folders, dest, dry.get(), log, mode.get() == "mover", rename.get())
                 ok = True
             except Exception as e:
                 log(f"ERROR: {e}")
@@ -859,7 +863,7 @@ def gui():
         if not d:
             return
         if not messagebox.askyesno("Deshacer", "Los archivos del último movimiento volverán a su "
-                                   "carpeta original.\n\n¿Continuar?"):
+                                   "carpeta y nombre originales.\n\n¿Continuar?"):
             return
         out.delete("1.0", "end")
 
@@ -881,19 +885,15 @@ def main():
         return gui()
     if len(sys.argv) == 3 and sys.argv[1] == "--deshacer":
         return undo(sys.argv[2])
-    ap = argparse.ArgumentParser(description="Copia las canciones de tu colección Rekordbox encontradas en carpetas.")
+    ap = argparse.ArgumentParser(description="Copia o mueve las canciones de tu colección Rekordbox encontradas en carpetas.")
     ap.add_argument("xml")
     ap.add_argument("destino")
     ap.add_argument("origen", nargs="+")
     ap.add_argument("--simular", action="store_true")
-    ap.add_argument("--titulo", action="store_true", help="escribe el titulo del XML en la etiqueta (coincidencias seguras)")
-    ap.add_argument("--renombrar", action="store_true", help="renombra el archivo con el titulo del XML (coincidencias seguras)")
-    ap.add_argument("--media", action="store_true", help="incluye confianza media al etiquetar/renombrar")
-    ap.add_argument("--sin-etiquetas", action="store_true", help="no lee el titulo de la etiqueta de los archivos")
-    ap.add_argument("--mover", action="store_true", help="mueve en vez de copiar (guarda registro para deshacer)")
-    ap.add_argument("--alternativas", action="store_true", help="copia tambien las alternativas dudosas a _revisar")
+    ap.add_argument("--mover", action="store_true", help="mueve en vez de copiar (renombra siempre; guarda registro para deshacer)")
+    ap.add_argument("--renombrar", action="store_true", help="renombra con el nombre y título del XML")
     a = ap.parse_args()
-    run(a.xml, a.origen, a.destino, a.simular, print, a.alternativas, a.mover, a.titulo, a.renombrar, a.media, not a.sin_etiquetas)
+    run(a.xml, a.origen, a.destino, a.simular, print, a.mover, a.renombrar)
 
 
 if __name__ == "__main__":

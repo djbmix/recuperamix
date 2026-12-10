@@ -1,18 +1,21 @@
 # RecuperaMix
-Cruza el XML de tu colección de Rekordbox con carpetas de música y COPIA a una carpeta aparte las canciones que coinciden.
-Nunca borra ni mueve nada. Genera `informe_recuperamix.csv` y `faltan.txt`.
+Cruza el XML de tu colección de Rekordbox con carpetas de música y lleva a una carpeta aparte las canciones que coinciden.
 
-Uso: abre la app, elige el XML, la carpeta destino y las carpetas de origen. Empieza con "Solo simular".
-CLI: `python3 recuperamix.py coleccion.xml ~/Recuperada ~/Downloads/carpeta1 ~/Downloads/carpeta2`
+## Uso
+1. Elige el XML, las carpetas con música y la carpeta destino.
+2. Elige **Copiar** o **Mover**. Empieza con «Solo simular».
+3. «Renombrar» pone el nombre de archivo y el título (etiqueta) que tiene la canción en el XML. Al **mover** siempre se renombra.
 
 ## Cómo decide
-Cada archivo candidato recibe puntos: nombre igual al del XML (100), título o artista+título igual al nombre (90), artista y título dentro del nombre (60-80). El tamaño en bytes del XML suma +50 si es idéntico y +15 si está dentro del 1 %. Si hay varias candidatas con puntaje parecido, la pista queda marcada para revisar (revisar.txt, columna "Revisar" del informe).
+Cada archivo candidato recibe puntos: nombre de archivo del XML (100/95), título del XML igual al nombre o a la etiqueta del archivo (90), palabras en común (hasta 85). Suman el BPM inicial del título ("94. ...") o AverageBpm si aparece (+10) y el tamaño idéntico (+50). Se ignoran mayúsculas, acentos, "feat/ft" y "www/com".
+Si hay varias candidatas parecidas, o la coincidencia es débil, es **dudosa**: al mover se queda en el origen y aparece en `revisar.txt`; al copiar se copia sin renombrar.
 
-## Copiar o mover
-Por defecto copia. Con "Mover" los archivos coincidentes salen de la carpeta de origen y pasan al destino, de modo que en el origen solo quedan los que no coincidieron. Nunca pisa archivos; entre discos distintos copia, verifica el tamaño y solo entonces quita el original. Guarda `movimientos_FECHA.csv` en el destino y el botón "Deshacer último movimiento" (o `python3 recuperamix.py --deshacer CARPETA_DESTINO`) los devuelve a su sitio. Las alternativas dudosas siempre se copian, nunca se mueven.
+## Seguridad
+Nunca pisa archivos. Entre discos distintos copia, verifica y solo entonces quita el original. La etiqueta se escribe en la copia y se verifica. Mover guarda `movimientos_FECHA.csv`; el botón «Deshacer último movimiento» (o `python3 recuperamix.py --deshacer CARPETA_DESTINO`) devuelve todo a su sitio, con su nombre y título anteriores.
+Las canciones que ya están en la carpeta destino (de una pasada anterior) se reconocen y no se duplican.
 
-## Aplicar el título y el nombre del XML
-Opciones "Escribir título del XML en la etiqueta" y "Renombrar archivo como en el XML". Solo se aplican a coincidencias seguras (confianza alta o muy alta y sin varias candidatas parecidas). Solo se cambia la etiqueta TITLE (el resto, como el comentario "Energy N", no se toca). Se escribe en la copia del destino, se verifica leyendo de vuelta y, en modo mover, el original solo se quita si todo salió bien. Si la etiqueta falla (formato sin soporte), el archivo pasa sin etiquetar y queda anotado en el informe. Requiere `mutagen` (`python3 -m pip install mutagen`); la app compilada ya lo trae.
+## Archivos que genera en el destino
+`informe_recuperamix.csv`, `faltan.txt`, `revisar.txt` y, al mover, `movimientos_FECHA.csv`.
 
-## Cruce con BPM y etiquetas
-El BPM inicial del título del XML (p. ej. "94. LA BARRIA - ...") y el campo AverageBpm no se exigen, pero suman puntos si aparecen en el nombre o en el título del archivo. Si mutagen está instalado, también se lee la etiqueta de título de cada archivo (casilla "Leer también el título de la etiqueta"). El renombrado usa el título del XML: `94. LA BARRIA - WISIN - BREAK - ROBIN RAMOS.mp3`.
+CLI: `python3 recuperamix.py coleccion.xml DESTINO ORIGEN1 ORIGEN2 [--simular] [--mover] [--renombrar]`
+Para escribir títulos hace falta `mutagen` (`python3 -m pip install mutagen`); la app compilada ya lo trae.
