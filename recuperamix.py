@@ -195,63 +195,187 @@ def run(xml_path, folders, dest, dry_run=False, log=print):
 
 
 def gui():
+    import subprocess
     import threading
     import tkinter as tk
-    from tkinter import filedialog, messagebox, scrolledtext
+    from tkinter import filedialog, messagebox, ttk
+
+    BG, CARD, FG, MUTED = "#12141a", "#1c1f29", "#eceef4", "#8b90a3"
+    ACC, ACC2, OK, WARN = "#7c5cff", "#6746e6", "#3ddc97", "#ffb454"
 
     root = tk.Tk()
     root.title("RecuperaMix")
-    root.geometry("640x560")
-    xml_var, dest_var, dry = tk.StringVar(), tk.StringVar(), tk.BooleanVar(value=True)
+    root.configure(bg=BG)
+    root.geometry("780x740")
+    root.minsize(720, 660)
 
-    def row(label, var, cmd, r):
-        tk.Label(root, text=label).grid(row=r, column=0, sticky="w", padx=8, pady=4)
-        tk.Entry(root, textvariable=var, width=52).grid(row=r, column=1, padx=4)
-        tk.Button(root, text="Elegir…", command=cmd).grid(row=r, column=2, padx=6)
+    st = ttk.Style(root)
+    try:
+        st.theme_use("clam")
+    except tk.TclError:
+        pass
+    st.configure("TFrame", background=BG)
+    st.configure("Card.TFrame", background=CARD)
+    st.configure("TLabel", background=BG, foreground=FG, font=("Helvetica", 12))
+    st.configure("Card.TLabel", background=CARD, foreground=FG, font=("Helvetica", 12))
+    st.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Helvetica", 11))
+    st.configure("Title.TLabel", background=BG, foreground=FG, font=("Helvetica", 26, "bold"))
+    st.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Helvetica", 12))
+    st.configure("Step.TLabel", background=CARD, foreground=ACC, font=("Helvetica", 12, "bold"))
+    st.configure("Pick.TButton", background="#2a2e3d", foreground=FG, borderwidth=0,
+                 padding=(14, 8), font=("Helvetica", 11))
+    st.map("Pick.TButton", background=[("active", "#363b4f")])
+    st.configure("Go.TButton", background=ACC, foreground="white", borderwidth=0,
+                 padding=(20, 12), font=("Helvetica", 14, "bold"))
+    st.map("Go.TButton", background=[("active", ACC2), ("disabled", "#3a3d4a")])
+    st.configure("TCheckbutton", background=CARD, foreground=FG, font=("Helvetica", 12))
+    st.map("TCheckbutton", background=[("active", CARD)])
+    st.configure("TProgressbar", troughcolor=CARD, background=ACC, borderwidth=0, thickness=8)
 
-    row("XML de Rekordbox:", xml_var,
-        lambda: xml_var.set(filedialog.askopenfilename(filetypes=[("XML", "*.xml")]) or xml_var.get()), 0)
-    row("Carpeta destino:", dest_var,
-        lambda: dest_var.set(filedialog.askdirectory() or dest_var.get()), 1)
+    xml_var, dest_var = tk.StringVar(), tk.StringVar()
+    dry = tk.BooleanVar(value=True)
 
-    tk.Label(root, text="Carpetas con música (origen):").grid(row=2, column=0, columnspan=3, sticky="w", padx=8)
-    lb = tk.Listbox(root, height=6, width=80)
-    lb.grid(row=3, column=0, columnspan=3, padx=8)
+    ttk.Label(root, text="RecuperaMix", style="Title.TLabel").pack(anchor="w", padx=24, pady=(20, 0))
+    ttk.Label(root, text="Cruza tu colección de Rekordbox con tus carpetas y copia solo lo que ya tenías.",
+              style="Sub.TLabel").pack(anchor="w", padx=24, pady=(0, 14))
+
+    def card():
+        f = ttk.Frame(root, style="Card.TFrame", padding=14)
+        f.pack(fill="x", padx=24, pady=6)
+        f.columnconfigure(1, weight=1)
+        return f
+
+    def entry(parent, var):
+        return tk.Entry(parent, textvariable=var, bg="#12141a", fg=FG, insertbackground=FG,
+                        relief="flat", highlightthickness=1, highlightbackground="#2a2e3d",
+                        highlightcolor=ACC, font=("Helvetica", 12))
+
+    # Paso 1: XML
+    c1 = card()
+    ttk.Label(c1, text="1", style="Step.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(c1, text="Archivo XML de Rekordbox", style="Card.TLabel").grid(row=0, column=1, sticky="w")
+    entry(c1, xml_var).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0), ipady=6, padx=(0, 10))
+
+    def pick_xml():
+        p = filedialog.askopenfilename(title="Elige el XML de Rekordbox",
+                                       filetypes=[("Todos los archivos", "*"), ("XML", "*.xml")])
+        if p:
+            xml_var.set(p)
+
+    ttk.Button(c1, text="Elegir archivo…", style="Pick.TButton", command=pick_xml).grid(row=1, column=2, pady=(8, 0))
+    ttk.Label(c1, text="Puedes elegirlo con el botón o pegar la ruta completa en el recuadro.",
+              style="Muted.TLabel").grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    c1.columnconfigure(0, weight=1)
+
+    # Paso 2: origen
+    c2 = card()
+    ttk.Label(c2, text="2", style="Step.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(c2, text="Carpetas con música (donde buscar)", style="Card.TLabel").grid(row=0, column=1, sticky="w")
+    lb = tk.Listbox(c2, height=4, bg="#12141a", fg=FG, selectbackground=ACC, relief="flat",
+                    highlightthickness=1, highlightbackground="#2a2e3d", font=("Helvetica", 12),
+                    activestyle="none", selectmode="extended")
+    lb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0), padx=(0, 10))
+    side = ttk.Frame(c2, style="Card.TFrame")
+    side.grid(row=1, column=2, sticky="n", pady=(8, 0))
 
     def add():
-        d = filedialog.askdirectory()
-        if d:
+        d = filedialog.askdirectory(title="Elige una carpeta con música")
+        if d and d not in lb.get(0, "end"):
             lb.insert("end", d)
 
     def rem():
         for i in reversed(lb.curselection()):
             lb.delete(i)
 
-    bf = tk.Frame(root)
-    bf.grid(row=4, column=0, columnspan=3, pady=4)
-    tk.Button(bf, text="Añadir carpeta", command=add).pack(side="left", padx=4)
-    tk.Button(bf, text="Quitar", command=rem).pack(side="left", padx=4)
-    tk.Checkbutton(root, text="Solo simular (no copia nada)", variable=dry).grid(row=5, column=0, columnspan=3)
-    out = scrolledtext.ScrolledText(root, height=14, width=80)
-    out.grid(row=7, column=0, columnspan=3, padx=8, pady=6)
+    ttk.Button(side, text="＋ Añadir", style="Pick.TButton", command=add).pack(fill="x")
+    ttk.Button(side, text="Quitar", style="Pick.TButton", command=rem).pack(fill="x", pady=(6, 0))
+    c2.columnconfigure(0, weight=1)
+
+    # Paso 3: destino
+    c3 = card()
+    ttk.Label(c3, text="3", style="Step.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(c3, text="Carpeta donde se copiarán las canciones", style="Card.TLabel").grid(row=0, column=1, sticky="w")
+    entry(c3, dest_var).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0), ipady=6, padx=(0, 10))
+
+    def pick_dest():
+        d = filedialog.askdirectory(title="Elige la carpeta destino")
+        if d:
+            dest_var.set(d)
+
+    ttk.Button(c3, text="Elegir carpeta…", style="Pick.TButton", command=pick_dest).grid(row=1, column=2, pady=(8, 0))
+    c3.columnconfigure(0, weight=1)
+
+    ttk.Checkbutton(c3, text="Solo simular (no copia nada, solo muestra qué encontraría)",
+                    variable=dry).grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+    # Botón y progreso
+    go_btn = ttk.Button(root, text="Buscar y copiar", style="Go.TButton")
+    go_btn.pack(fill="x", padx=24, pady=(12, 4))
+    bar = ttk.Progressbar(root, mode="indeterminate")
+    bar.pack(fill="x", padx=24, pady=(2, 4))
+
+    out = tk.Text(root, height=7, bg=CARD, fg=FG, relief="flat", font=("Menlo", 11),
+                  highlightthickness=0, padx=10, pady=8, wrap="word")
+    out.pack(fill="both", expand=True, padx=24, pady=(4, 8))
+    out.insert("end", "Elige el XML, las carpetas de origen y el destino. Empieza con «Solo simular».\n")
+
+    open_btn = ttk.Button(root, text="Abrir carpeta destino", style="Pick.TButton")
 
     def log(m):
-        root.after(0, lambda: (out.insert("end", m + "\n"), out.see("end")))
+        def _w():
+            out.insert("end", m + "\n")
+            out.see("end")
+        root.after(0, _w)
+
+    def open_dest():
+        d = dest_var.get()
+        if not os.path.isdir(d):
+            return
+        if sys.platform == "darwin":
+            subprocess.run(["open", d])
+        elif sys.platform.startswith("win"):
+            os.startfile(d)
+        else:
+            subprocess.run(["xdg-open", d])
+
+    open_btn.configure(command=open_dest)
+
+    def finish(ok_msg):
+        bar.stop()
+        go_btn.state(["!disabled"])
+        if ok_msg and not dry.get():
+            open_btn.pack(before=out, pady=(0, 8))
 
     def go():
         folders = list(lb.get(0, "end"))
-        if not (xml_var.get() and dest_var.get() and folders):
-            messagebox.showwarning("Faltan datos", "Elige el XML, la carpeta destino y al menos una carpeta de origen.")
+        xml = xml_var.get().strip().strip('"')
+        dest = dest_var.get().strip().strip('"')
+        if not os.path.isfile(xml):
+            messagebox.showwarning("Falta el XML", "Elige el archivo XML de Rekordbox (paso 1).")
             return
+        if not folders:
+            messagebox.showwarning("Faltan carpetas", "Añade al menos una carpeta con música (paso 2).")
+            return
+        if not dest:
+            messagebox.showwarning("Falta el destino", "Elige la carpeta destino (paso 3).")
+            return
+        out.delete("1.0", "end")
+        open_btn.pack_forget()
+        go_btn.state(["disabled"])
+        bar.start(12)
 
         def work():
+            ok = False
             try:
-                run(xml_var.get(), folders, dest_var.get(), dry.get(), log)
+                run(xml, folders, dest, dry.get(), log)
+                ok = True
             except Exception as e:
                 log(f"ERROR: {e}")
+            root.after(0, lambda: finish(ok))
+
         threading.Thread(target=work, daemon=True).start()
 
-    tk.Button(root, text="Buscar y copiar", command=go, height=2).grid(row=6, column=0, columnspan=3, pady=4)
+    go_btn.configure(command=go)
     root.mainloop()
 
 
